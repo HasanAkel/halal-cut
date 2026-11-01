@@ -1,0 +1,29 @@
+# Media — never publish movies, samples, or processing outputs
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.wav
+*.flac
+*.m4a
+*.aac
+*.mp3
+
+# Model weights (auto-download on first run; see README)
+models/
+*.onnx
+*.pt
+
+# Work artifacts
+output/
+sample/
+__pycache__/
+*.pyc
+.audit.json
+.work/
+
+# Misc
+*.pdf
+Thumbs.db
+desktop.ini

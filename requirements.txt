@@ -1,0 +1,24 @@
+# Core pipeline
+numpy
+scipy
+soundfile
+tqdm
+opencv-python
+
+# Audio: DeepFilterNet3 via ONNX Runtime (no Rust toolchain needed)
+deepfilter-stream
+onnxruntime
+
+# Audio fallback engine (only used if the ONNX denoiser fails; keeps singing!)
+demucs
+
+# Video: person detection
+ultralytics
+torch --index-url https://download.pytorch.org/whl/cpu
+torchvision
+
+# Video: gender classification (downloads model weights on first run)
+deepface
+tf-keras
+werkzeug
+flask
