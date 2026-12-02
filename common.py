@@ -16,6 +16,18 @@ OUTPUT_DIR = WORKSPACE / "output"
 SAMPLE_DIR = WORKSPACE / "sample"
 
 
+def utf8_console() -> None:
+    """Make print() safe for non-ASCII log text (arrows, names) when stdout
+    is redirected to a file on Windows (cp1252 raised UnicodeEncodeError and
+    killed a resumed run). Child processes inherit UTF-8 via the env."""
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _exe(name: str) -> str:
     return name + (".exe" if os.name == "nt" else "")
 
@@ -122,6 +134,50 @@ def duration_of(path: str | Path) -> float:
         if "duration" in s:
             return float(s["duration"])
     return 0.0
+
+
+SEEK_GAP_FRAMES = 1500   # walk (grab) gaps up to ~60 s; seek beyond that
+
+
+def iter_frames(src: str | Path, indices, seek_gap: int = SEEK_GAP_FRAMES):
+    """Yield (frame_idx, frame_bgr) for the requested indices in ascending
+    order, reading the video front-to-back.
+
+    Replaces per-request `cap.set(POS_FRAMES)` jumps: those re-decode from
+    the previous keyframe for every request and can land on the wrong frame
+    on some containers. Here short gaps are walked with grab() (decode
+    only, no colour conversion), so frame numbering matches the detect pass
+    exactly; only gaps longer than `seek_gap` frames use a seek.
+    """
+    import cv2
+
+    want = sorted({int(i) for i in indices if int(i) >= 0})
+    if not want:
+        return
+    cap = cv2.VideoCapture(str(src))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open {src}")
+    pos = 0   # index of the frame the next grab() returns
+    try:
+        for target in want:
+            if target - pos > seek_gap:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+                pos = target
+            ok = True
+            while pos < target:
+                ok = cap.grab()
+                if not ok:
+                    break
+                pos += 1
+            if not ok:
+                return
+            ok, frame = cap.read()
+            if not ok:
+                return
+            pos += 1
+            yield target, frame
+    finally:
+        cap.release()
 
 
 def hfmt(seconds: float) -> str:

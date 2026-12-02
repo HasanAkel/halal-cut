@@ -17,18 +17,19 @@ Stages:
   3. mux_final   : blurred video + clean audio + original subtitles,
                    chapters, extra audio tracks, font attachments -> .mkv
 
-Quality profiles (--quality):
-  fast     : yolo11n, detect every 5th frame, imgsz 480, hevc_qsv
-  balanced : yolo11s, detect every 2nd frame, imgsz 640, hevc_qsv
-  max      : yolo11m, detect EVERY frame, imgsz 768, hevc_qsv x265 CRF 22,
-             AAC 256k audio (default - best detection quality, overnight-able)
-  ultra    : same detection as max, final encode libx265 CRF 18 veryfast
-             (best encode quality; still CPU-bound, many hours per movie -
-             use only if runtime truly does not matter)
+Quality profiles (--quality) — default **balanced** + **sparse** schedule:
+  fast     : yolo11n, imgsz 480, hevc_qsv
+  balanced : yolo11s, imgsz 640, hevc_qsv  (default)
+  max/ultra: heavier models (use with --schedule dense only if you accept
+             multi-hour runs). Prefer sparse schedule (default) always.
+
+Sparse schedule (default): scene-cut detect, skip ~2s when no woman, reuse
+blur boxes while motion is low. See OPTIMIZATIONS.md for drawbacks.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -97,24 +98,33 @@ def detect_style(src: Path) -> str:
 
 
 def main() -> int:
+    from common import utf8_console
+    utf8_console()
     ap = argparse.ArgumentParser(
         description="Halal Cut: music-free audio + women blurred, remuxed mkv")
     ap.add_argument("--input", "-i", required=True, help="source movie file")
     ap.add_argument("--output", "-o", default=None,
                     help="final mkv (default: output/<input>.halal.mkv)")
-    ap.add_argument("--quality", choices=list(PROFILES), default="max",
-                    help="fast | balanced | max (default: max)")
+    ap.add_argument("--quality", choices=list(PROFILES), default="balanced",
+                    help="fast | balanced | max | ultra (default: balanced)")
+    ap.add_argument("--schedule", choices=["sparse", "dense"], default="sparse",
+                    help="sparse=scene/2s-skip/box-reuse (default); dense=legacy slow")
     ap.add_argument("--audio-index", type=int, default=None,
                     help="which audio stream (among audio streams) is the dialogue track")
     ap.add_argument("--skip-audio", action="store_true")
     ap.add_argument("--skip-video", action="store_true")
     ap.add_argument("--detect-every", type=int, default=None,
-                    help="override profile: run YOLO every Nth frame")
-    ap.add_argument("--blur-strength", type=int, default=41)
+                    help="override profile: dense schedule only")
+    ap.add_argument("--blur-strength", type=int, default=None,
+                    help="default: video_blur DEFAULT_BLUR_STRENGTH (71, strong)")
     ap.add_argument("--blur-mode", choices=["gauss", "pixel"], default="gauss")
+    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="auto",
+                    help="crowd scenes: blur ALL people except the principal "
+                         "few (kills flicker); auto enables itself in dense "
+                         "crowd windows")
     ap.add_argument("--gender-mode", choices=["auto", "all", "none"], default="auto",
                     help="auto = women-only voting (default); all/none = debug only")
-    ap.add_argument("--gender-threshold", type=float, default=0.80)
+    ap.add_argument("--gender-threshold", type=float, default=0.90)
     ap.add_argument("--style", choices=["auto", "live", "anime"], default="auto",
                     help="auto = detect anime vs live-action from sample frames")
     ap.add_argument("--audio-mode", choices=["auto", "df3", "karaoke"], default="auto",
@@ -124,14 +134,40 @@ def main() -> int:
                          "auto = karaoke for anime, df3 for live-action")
     ap.add_argument("--anime-body-width-scale", type=float, default=1.9)
     ap.add_argument("--anime-body-height-scale", type=float, default=3.4)
+    ap.add_argument("--anime-body-fusion", action="store_true",
+                    help="anime: fuse face gender with body signals "
+                         "(long-hair heuristic; see anime_models.py)")
     ap.add_argument("--test-clip", type=float, default=None,
                     help="only process the first N seconds (quick validation)")
     ap.add_argument("--keep-work", action="store_true",
                     help="keep intermediate files in output/work")
+    ap.add_argument("--no-cleanup", action="store_true",
+                    help="skip post-detect Woman reconfirm cleanup (default: on)")
+    ap.add_argument("--keep-other-audio", action="store_true",
+                    help="also mux the ORIGINAL other audio tracks (other "
+                         "languages/commentary - these still contain music)")
+    ap.add_argument("--accel", choices=["auto", "gpu", "cpu", "off"],
+                    default=None,
+                    help="model acceleration: auto = Intel iGPU via OpenVINO "
+                         "when available (default); off = legacy CPU path")
+    ap.add_argument("--resume", action="store_true",
+                    help="reuse the saved detection checkpoint when the input "
+                         "and settings match (skips the slowest stage)")
     args = ap.parse_args()
+    if args.accel:
+        os.environ["HALAL_ACCEL"] = args.accel
 
     prof = PROFILES[args.quality]
     detect_every = args.detect_every or prof["detect_every"]
+    if args.blur_strength is None:
+        from video_blur import DEFAULT_BLUR_STRENGTH
+        args.blur_strength = DEFAULT_BLUR_STRENGTH
+    if args.quality in ("max", "ultra"):
+        # robustness-first defaults for the 'max' profile (recall priority):
+        #  * detected women stay locked slightly longer through occlusion
+        #  * dense FG sampling: more women found per scene (max covers cost)
+        os.environ.setdefault("HALAL_HOLD_MISSES", "24")
+        os.environ.setdefault("HALAL_ACTIVE_RESAMPLE_SEC", "0.35")
 
     src = Path(args.input).resolve()
     if not src.is_file():
@@ -175,14 +211,15 @@ def main() -> int:
         clean_fn = (audio_clean.clean_audio_karaoke if audio_mode == "karaoke"
                     else audio_clean.clean_audio)
         full_wav = work / f"{src.stem}_full48k.wav"
+        karaoke_kw = ({"full_wav": full_wav, "stems_dir": work / "karaoke"}
+                      if audio_mode == "karaoke" else {})
         res = clean_fn(
             src, clean_audio,
             audio_index=args.audio_index,
             duration=None,
             workdir=work,
             bitrate=prof["audio_bitrate"],
-            **({"full_wav": full_wav if full_wav.is_file() else None,
-                "stems_dir": work / "karaoke"} if audio_mode == "karaoke" else {}),
+            **karaoke_kw,
         )
         engine = res["engine"]
         print(f"Audio engine: {engine}")
@@ -202,6 +239,7 @@ def main() -> int:
                "--input", str(src), "--output", str(blurred),
                "--audit-json", str(audit_json),
                "--detect-every", str(detect_every),
+               "--schedule", args.schedule,
                "--imgsz", str(prof["imgsz"]),
                "--yolo-weights", prof["yolo"],
                "--blur-strength", str(args.blur_strength),
@@ -210,10 +248,17 @@ def main() -> int:
                "--gender-threshold", str(args.gender_threshold),
                "--style", style,
                "--anime-body-width-scale", str(args.anime_body_width_scale),
-               "--anime-body-height-scale", str(args.anime_body_height_scale),
-               "--encoder", prof["encoder"],
-               "--crf", str(prof["crf"]),
-               "--preset", prof["preset"]]
+               "--anime-body-height-scale", str(args.anime_body_height_scale)]
+        if args.anime_body_fusion and style == "anime":
+            cmd += ["--anime-body-fusion"]
+        if args.no_cleanup:
+            cmd += ["--no-cleanup"]
+        if args.resume:
+            cmd += ["--reuse-detect"]
+        cmd += ["--focus-mode", args.focus_mode,
+                "--encoder", prof["encoder"],
+                "--crf", str(prof["crf"]),
+                "--preset", prof["preset"]]
         if args.test_clip:
             cmd += ["--max-seconds", str(args.test_clip)]
         run(cmd)
@@ -228,7 +273,8 @@ def main() -> int:
         OUTPUT_DIR / f"{stem}.halal.mkv")
     final.parent.mkdir(parents=True, exist_ok=True)
     import mux_final
-    mux_final.mux(blurred, clean_audio, src, final, args.audio_index)
+    mux_final.mux(blurred, clean_audio, src, final, args.audio_index,
+                  keep_other_audio=args.keep_other_audio)
 
     # copy the audit JSON next to the final output too
     import shutil

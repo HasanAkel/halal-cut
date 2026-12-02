@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 TILE_W, TILE_H = 270, 360
 LABEL_H = 56

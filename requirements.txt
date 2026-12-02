@@ -1,3 +1,7 @@
+# CPU-only PyTorch wheels (no CUDA on this machine). Index options must be
+# on their own line; per-requirement --index-url is not applied by pip.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 # Core pipeline
 numpy
 scipy
@@ -5,16 +9,20 @@ soundfile
 tqdm
 opencv-python
 
+# Intel iGPU (Iris Xe) acceleration: YOLO, gender model, OpenCLIP run as
+# OpenVINO IR on the GPU (see ov_accel.py; HALAL_ACCEL=off disables)
+openvino
+
 # Audio: DeepFilterNet3 via ONNX Runtime (no Rust toolchain needed)
 deepfilter-stream
 onnxruntime
-
-# Audio fallback engine (only used if the ONNX denoiser fails; keeps singing!)
+# Audio: demucs karaoke separation + Silero VAD speech gating
 demucs
+silero-vad
 
 # Video: person detection
 ultralytics
-torch --index-url https://download.pytorch.org/whl/cpu
+torch
 torchvision
 
 # Video: gender classification (downloads model weights on first run)
@@ -22,3 +30,14 @@ deepface
 tf-keras
 werkzeug
 flask
+
+# Video: appearance check for front-facing women whose face was missed
+open_clip_torch
+
+# Anime: WD14 1girl/1boy final blur gate (men-protection)
+dghs-imgutils
+Pillow
+hfutils
+
+# Benchmark labeling workbook (review_sheet_xlsx.py)
+openpyxl

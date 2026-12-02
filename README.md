@@ -6,25 +6,122 @@ Takes a movie file and produces a new `.mkv` with:
    enhancement — keeps speech, suppresses music/ambience).
 2. **Only women blurred** in the video. Two content paths with the same
    voting policy: **live-action** (YOLO person detection + deepface gender)
-   and **anime** (deepghs anime face detector + DOF animeGender-dvgg-0.8).
+   and **anime** (deepghs anime face detector + DOF animeGender-dvgg-0.8,
+   optionally fused with body signals — see *Anime body fusion* below).
    **Men are never blurred** — see the blur policy below.
 3. **Original subtitles, chapters, other audio tracks and font attachments**
    remuxed back in (unchanged).
 
 Everything runs locally on CPU + Intel Quick Sync (iGPU) — no NVIDIA/CUDA.
 
+## CRITICAL performance note: onnxruntime is broken on this machine (fixed)
+
+onnxruntime (1.22.1 *and* 1.31.1 tested) executes certain ONNX graphs
+100–700× slower than OpenCV's DNN executor on this machine (Intel Iris Xe,
+16 threads): the 45 MB anime gender model took **~13 s per run** through
+ORT vs **~52 ms** through `cv2.dnn` (same graph, same inputs, identical
+outputs), while numpy matmul on the same CPU is fast. This silently
+crippled every gender vote (and collapsed the measured throughputs).
+
+**`fast_ort.py` fixes this.** It mimics `onnxruntime.InferenceSession`:
+real ORT is used only for model metadata, inference is executed by
+`cv2.dnn`, the first run is numerically cross-checked against real ORT
+once, and any incompatible/incorrect graph automatically falls back to
+real ORT (correct, just slow). `anime_models.py` uses it directly and
+`audio_clean.py` patches `deepfilter_stream` with it. After the fix, a
+per-face gender classify dropped from ~23 s to **0.08 s** (plus a one-time
+~11 s verification on the first call).
+
+## Intel Iris Xe acceleration (OpenVINO)
+
+`ov_accel.py` runs every heavy network on the iGPU through OpenVINO
+(converted once, cached in `models\ov\`):
+
+| model | CPU (before) | Iris Xe | parity (validate_accel.py) |
+|---|---|---|---|
+| YOLO11s person detect (640) | 97 ms/frame | **16 ms/frame** | 282/283 boxes @IoU 0.7 |
+| deepface VGG gender | 104 ms/crop | **48 ms/crop** (batched per frame) | 243/243 labels identical |
+| OpenCLIP ViT-B-32 (recall) | torch CPU | OpenVINO GPU FP32 | 32/32 verdicts, cosine 1.000 |
+| YOLO11n-seg masks (768) | torch CPU | OpenVINO GPU | same input shape as torch |
+
+- YOLO IRs are exported at the **source aspect ratio** (e.g. 640x384 for
+  16:9): exactly the pixels PyTorch's rect inference sees. A square IR
+  found ~10% extra people and changed decisions.
+- Gender runs **FP16** on the GPU, and any face whose P(Woman) lands within
+  0.04 of a decision boundary (0.5 / threshold / Man 0.85 / 0.95) is
+  re-scored in **exact FP32**, so labels are identical to the FP32 path.
+  The remaining gender cost is YuNet face finding on the CPU (~15 ms/view).
+- `--accel auto|gpu|cpu|off` on `halal_cut.py` (env `HALAL_ACCEL`);
+  `off` = the original PyTorch/TensorFlow CPU path. Any OpenVINO failure
+  falls back to CPU for that model and says so.
+- After upgrading OpenVINO / drivers / models run
+  `C:\pm\vc\Scripts\python validate_accel.py --input clip.mp4` — it
+  exits 1 on any gender label disagreement.
+
+## Anime body fusion (new)
+
+Anime faces are tiny and androgynous, so gender now optionally fuses
+**body signals** with the head model (`--anime-body-fusion` on
+`halal_cut.py` / `video_blur.py`):
+
+- `AnimeBodyHeuristics.long_hair_score` (in `anime_models.py`): samples the
+  hair color ring around the face, measures how much of the below/beside
+  region matches that color and how vertically continuous the matches are
+  → 0..1 long-hair-likeness. Pure NumPy, ~10–70 ms per crop.
+- `AnimeFusedGenderClassifier`: Woman vote if the head model is confident,
+  OR the head model leans female (P ≥ 0.60) AND the body agrees
+  (long hair ≥ 0.55). The Man-veto (P ≥ 0.90 male) is preserved and can
+  also fire from the optional tagger. Fail-open semantics unchanged.
+- Optional `ml-danbooru` body tagger (`anime_tagger.py`,
+  env `HALAL_ANIME_TAGGER=1`): tags the body crop
+  (1girl/1boy/skirt/dress/…). Currently **slow on this machine**
+  (~5 s/crop, ORT fallback) and contradictory on tiny crops — off by
+  default, kept for experimentation.
+
+Measured on HAIKUWI (22 faces / 16 frames): fusion recovered 1
+uncertain→Woman (0.77 → 0.92 via hair signal), no male changes.
+
+## Benchmark + labeling workflow (new)
+
+```powershell
+# 1. pick benchmark clips (music+dialog, mixed-gender, motion):
+C:\pm\vc\Scripts\python clip_selector.py --input Movie.mp4 --n 5 --window 20
+# 2. time the pipeline per clip:
+C:\pm\vc\Scripts\python bench_pipeline.py --manifest output\bench\clips_manifest.json --quality fast
+#    (re-run with --quality max for the high-quality profile; both stay in timings.json)
+# 3. build the Excel labeling workbook:
+C:\pm\vc\Scripts\python review_sheet_xlsx.py --bench output\bench
+```
+
+`output\bench\review_labels.xlsx` has: *Label here* (dropdowns per clip:
+women blurred? men not blurred? music removed? talking audible? natural
+dialogue? ambience? blur quality? overall 1–5), *Clips* (selection scores +
+thumbnails), *Timings* (per-stage pipeline times), *Tracks* (per-person
+audit rows), *How to use*.
+
 ## Blur policy — WOMEN ONLY, FAIL-OPEN
 
+Default (`--schedule sparse`, live action):
+
 ```
-blur a person ONLY if their track has
-    woman_votes >= 3  AND  woman_votes / confident_votes >= 60%
+lock blur on a FOREGROUND person (box >= 1.5% of frame) when ONE sample has
+    an OWNED face (centre in the middle 60% of the person box) with
+    P(Woman) >= max(--gender-threshold, 0.80) and no Man veto (P(Man) >= 0.85)
+while locked, the person's gender is RE-CHECKED on every re-acquire after a
+    miss and on every 3rd refresh (HALAL_LOCK_RECHECK_EVERY); a confident
+    Man ends the blur immediately
+then: cleanup reconfirm (Woman >= 0.80 on a mid frame), front-woman recall
+    (OpenCLIP, front-facing only), salvage of UNCERTAIN cleanup drops only
+    (a track cleanup dropped as Man is never restored)
 ```
 
+Legacy `--schedule dense`: `woman_votes >= 5 AND woman share >= 80%`.
+
 - A "vote" = one YOLO detection + one deepface gender classification of the
-  person crop (deepface detects and aligns the face inside the crop itself).
-- Votes are aggregated **per person-track** (tracks are split at hard scene
-  cuts via frame-difference detection, so one person's votes never bleed into
-  another's).
+  person crop (YuNet detects and aligns the face inside the crop itself;
+  only a face owned by that person may vote).
+- Votes are aggregated **per person-track**; tracks end at every scene
+  boundary from the offline ffmpeg scene pass (all cuts, any frame).
 - **Any error, low confidence, or uncertainty counts as NO blur.** The
   failure mode is a missed woman, never a blurred man. In this project an
   unblurred man is unacceptable; a missed woman is the acceptable risk —
@@ -52,23 +149,30 @@ C:\pm\vc\Scripts\python halal_cut.py --input HAIKUWI.mp4 --style anime
 
 - **Detector**: `deepghs/anime_face_detection` v1.4_s (ONNX, ~45 MB) —
   YOLOv8-style single-class anime-face detector.
-- **Gender**: `DOFOFFICIAL/animeGender-dvgg-0.8` alpha (ONNX, ~45 MB) —
-  binary female/male classifier purpose-built for anime head crops.
-  It was chosen over an ml-danbooru tagger (`1girl`/`1boy` tags) which
-  fired contradictory tags on the same test crops (e.g. one girl crop
-  tagged `1boy` 0.78 vs `1girl` 0.56).
-- Same women-only voting policy, thresholds and audit JSON as live-action.
+- **Gender (vote)**: `DOFOFFICIAL/animeGender-dvgg-0.8` alpha (ONNX) for
+  per-frame votes. Sports-anime / bishounen males often score Woman at
+  P≈1.0, so votes alone are not trusted for blur.
+- **Gender (final gate)**: WD14 SwinV2 `1girl`/`1boy` (+ `male_focus`,
+  min crop side 72px) runs once per blur-candidate track. Fail-open:
+  any veto / tiny crop / uncertainty ⇒ skip. Men must never be blurred.
+- **Anime vote bars** (stricter than live): ≥5 Woman votes, mean P≥0.90,
+  hard Man veto at P≥0.90, ≥2 detection frames, then WD14 confirm.
+- **Audio default for anime**: `--audio-mode karaoke` (demucs:
+  original − instrumental). Voices are never run through DeepFilterNet
+  (DF3 mangles stylized VA). Live-action still defaults to DF3.
 - Anime faces are small relative to the character, so the blur box extends
   from the face down over head+torso: `--anime-body-width-scale 1.9`,
   `--anime-body-height-scale 3.4` (tune for your show).
 - Style auto-detection samples 5 frames mid-video; ≥3 anime faces ⇒ anime
   mode (measured: HAIKUWI 8/5 hits → anime; ToS 2/5 → live).
 
-Validated on HAIKUWI.mp4 (portrait anime, 2-min slice, `fast` profile):
-92 tracks — 30 blurred (all Woman-majority, conf 0.85–1.00), 62 skipped
-(incl. two Man-voted tracks 10/10 and 4/4 and 5 all-uncertain fragments),
-0 classifier errors. Same scene contained a Man 10/10 track (unblurred)
-next to Woman 10/10 tracks (blurred).
+Anime blur is **fitna-only** (not every woman): after women-only voting +
+WD14 1girl confirm, a curve/sexualization score
+(`large_breasts`/`cleavage`/`wide_hips`/…) must clear the bar. Ordinary
+girls, sports-anime cast, and all men are skipped.
+
+Validated on HAIKUWI.mp4 (`max` + karaoke + WD14): men never blurred.
+Playable: `output/HAIKUWI.halal.v2.h264.mp4` (rebuild with fitna gate next).
 
 ## Install (once)
 
@@ -91,8 +195,11 @@ and anime gender model (~45 MB).
 ## Usage
 
 ```powershell
-# full movie, maximum quality (default profile: max)
+# full movie (default profile: balanced, sparse schedule, Iris Xe auto)
 C:\pm\vc\Scripts\python halal_cut.py --input "D:\Movies\Movie.mkv" --output "D:\Movies\Movie.halal.mkv"
+
+# resume after a crash: reuse the saved detection checkpoint
+C:\pm\vc\Scripts\python halal_cut.py --input "D:\Movies\Movie.mkv" --resume
 
 # quick preview of the first 2 minutes
 C:\pm\vc\Scripts\python halal_cut.py --input movie.mkv --test-clip 120
@@ -110,13 +217,13 @@ C:\pm\vc\Scripts\python video_blur.py --input movie.mkv --output blurred.mkv
 C:\pm\vc\Scripts\python mux_final.py --video blurred.mkv --audio clean.m4a --original movie.mkv --output final.mkv
 ```
 
-### Quality profiles (`--quality`, default `max`)
+### Quality profiles (`--quality`, default `balanced`)
 
 | profile | YOLO | detect-every | imgsz | video encode | audio |
 |---|---|---|---|---|---|
 | `fast` | yolo11n | 5 | 480 | hevc_qsv (q=26) | AAC 192k |
-| `balanced` | yolo11s | 2 | 640 | hevc_qsv (q=24) | AAC 192k |
-| `max` (default) | yolo11m | 1 | 768 | **hevc_qsv x265 CRF 22** | AAC 256k |
+| `balanced` (default) | yolo11s | 2 | 640 | hevc_qsv (q=24) | AAC 192k |
+| `max` | yolo11m | 1 | 768 | **hevc_qsv x265 CRF 22** | AAC 256k |
 | `ultra` | yolo11m | 1 | 768 | libx265 CRF 18 preset veryfast | AAC 256k |
 
 Measured on this machine (Iris Xe iGPU, CPU inference), 120 s ToS test clip:
@@ -138,7 +245,21 @@ Audio enhancement (~10× realtime) is common to all profiles.
 
 Other options: `--detect-every N` (override profile), `--blur-strength 41`,
 `--blur-mode gauss|pixel`, `--pad 0.10`, `--gender-threshold 0.80`,
-`--audio-index N`, `--test-clip S`, `--keep-work`.
+`--audio-index N`, `--test-clip S`, `--keep-work`,
+`--accel auto|gpu|cpu|off` (Iris Xe via OpenVINO; default auto),
+`--resume` (reuse `<work>\<name>.audit.detect.json` when input + settings
+match), `--keep-other-audio` (also mux the original non-dialogue audio
+tracks; off by default because they still contain music — the cleaned
+track is tagged with the source language and flagged default).
+
+Source checks: HDR/10-bit and variable-frame-rate inputs print a warning
+(8-bit SDR output without tone mapping / constant-rate re-timing). Source
+colour tags (e.g. bt709) are carried to the output.
+
+Audio is processed in blocks (constant memory, any film length): DF3,
+loudness match, ambience blend and the VAD-gated karaoke rebuild all
+stream from disk; speech masks are cached per input at 16 kHz
+(`<name>_full48k.speech_mask16k.npy`).
 
 Environment: `HALAL_KEEP_AMBIENCE=0.15` mixes 15% of the original audio back
 under the cleaned dialogue (default 0 = strictly dialogue).
@@ -150,8 +271,24 @@ halal_cut.py     CLI entrypoint / orchestrator (quality profiles, style auto)
 audio_clean.py   audio extraction -> DeepFilterNet3 (ONNX) -> AAC
 video_blur.py    detection + tracking + voting + blur + qsv/x265 encode
 anime_models.py  anime face detector + anime gender classifier (ONNX)
+                 + body heuristics + fused classifier (body fusion)
+anime_tagger.py  optional ml-danbooru body tagger (fusion experiment)
+fast_ort.py      cv2.dnn-backed ort shim (fixes the ORT slowness on this box)
+clip_selector.py finds music+dialog, mixed-gender benchmark clips
+bench_pipeline.py times the pipeline per clip (stage-level timings)
+review_sheet_xlsx.py builds the Excel labeling workbook
+research_anime_body_gender.md  HF model survey + recommended body-gender
+                 architecture (tag-score fusion, person detector, CPU budget)
 mux_final.py     final remux (subs/chapters/extra audio preserved)
-common.py        ffmpeg discovery + ffprobe helpers
+common.py        ffmpeg discovery + ffprobe helpers + in-order frame reader
+ov_accel.py      Iris Xe (OpenVINO) acceleration for YOLO/gender/CLIP
+validate_accel.py parity + speed check: accelerated vs reference CPU path
+speech_vad.py    Silero VAD speech mask + streamed karaoke rebuild + limiter
+sparse_detect.py default sparse detection schedule (locks, rechecks)
+scene_cuts.py    ffmpeg scene-boundary authority
+cleanup_blur.py  post-detect Woman reconfirm (batched)
+front_recall.py  front-facing woman recall (OpenCLIP) + salvage pass
+appearance_gender.py OpenCLIP zero-shot appearance gender + facing
 compose_proof.py builds the controlled man/woman discrimination clip
 eval_anime.py    anime model evaluation on sampled frames
 eval_danbooru.py ml-danbooru tagger comparison (rejected option)

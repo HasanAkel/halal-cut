@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -45,10 +46,11 @@ import numpy as np
 from tqdm import tqdm
 
 from common import MODELS_DIR, ffmpeg, probe
+from scene_cuts import scene_bounds
 
 # --- policy constants (printed in the startup banner) -----------------------
-MIN_VOTES = 3          # confident votes needed before a track can be blurred
-WOMAN_MAJORITY = 0.60  # share of confident votes that must be Woman
+MIN_VOTES = 5          # confident votes needed before a track can be blurred
+WOMAN_MAJORITY = 0.80  # share of confident votes that must be Woman
 
 # Tightened ANIME-only policy (--style anime): feminine male (bishounen)
 # characters score high P(Woman), and anime's short cuts let small vote
@@ -57,6 +59,25 @@ ANIME_MIN_VOTES = 5          # confident Woman votes required (was 3)
 ANIME_MIN_MEAN_PWOMAN = 0.90 # mean P(Woman) across Woman votes must beat this
 ANIME_MAN_VETO_CONF = 0.90   # ONE Man vote at P>=this vetoes the whole track
 ANIME_MIN_DETS = 2           # track must span >= 2 distinct detection frames
+
+# --- blur UX (smooth ramp / stability / hysteresis / focus mode) ------------
+BLUR_RAMP_SEC = 0.35         # fade blur in/out over ~0.35s (no hard on/off)
+BLUR_EMA_ALPHA = 0.40        # box smoothing between samples (1=raw boxes)
+BLUR_HOLD_SEC = 1.00         # hysteresis: keep blur after a track disappears
+# (was 0.50; user round 3: blur kept flickering on/off between sparse
+# samples on spinning dancers — 1.0s hold fuses pieces into steady cover;
+# scene-clamped in blur_pass so it can never cross a cut)
+DEFAULT_BLUR_STRENGTH = 71   # gauss kernel (odd); pixel mode: strength//12
+FOCUS_MIN_UIDS = int(os.environ.get("HALAL_FOCUS_MIN_UIDS", "6"))
+FOCUS_WINDOW_SEC = 3.0       # crowd window length for focus-mode detection
+# Final WD14 1girl/1boy confirmation (dvgg alone mislabels sports-anime males)
+ANIME_WD14_MIN_GIRL = 0.85
+ANIME_WD14_GIRL_MARGIN = 0.20
+ANIME_WD14_MIN_SIDE = 72   # reject tiny crowd faces (WD14 hallucinates 1girl)
+ANIME_WD14_MIN_CROPS = 2   # single lucky crop must not unlock a blur
+# Fitna-only: ordinary girls / sports cast skipped; need strong curve tags
+ANIME_REQUIRE_FITNA = True
+ANIME_MIN_FITNA = 1.15
 
 POLICY_BANNER_TMPL = """
 ======================================================================
@@ -72,6 +93,9 @@ style = ANIME - tightened bars (all men-protection measures):
   * mean P(Woman) across Woman votes >= {a_mean}
   * HARD VETO: any single Man vote with P >= {a_veto} skips the track
   * track must span >= {a_dets} distinct detection frames
+  * FINAL GATE: WD14 1girl must beat 1boy (mislabels from dvgg alone blocked)
+  * FITNA ONLY: blur only if curve/sexualization score clears the bar
+    (large_breasts/cleavage/wide_hips/...); ordinary girls & men skipped
 ======================================================================"""
 
 POLICY_BANNER = f"""
@@ -105,8 +129,23 @@ def center(box: Box) -> tuple[float, float]:
     return (x + w / 2.0, y + h / 2.0)
 
 
-def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str) -> None:
-    """In-place strong blur / pixelate over a box."""
+def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str,
+                alpha: float = 1.0, mask: np.ndarray | None = None,
+                feather: int = 9) -> None:
+    """In-place strong blur / pixelate over a box, with alpha ramp support.
+
+    Gauss mode double-pass + a box-blur max() mix so film grain survives
+    (plain gaussian on grain leaves visible sharp-edges banding around the
+    blurred region; mixing back a noisier box blur hides the boundary).
+    alpha < 1 blends the effect with the original ROI (fade in/out).
+
+    mask (optional): uint8 255/0 person-shape mask in FULL-FRAME coordinates.
+    When given, the blur is composited ONLY where the mask is set (feathered
+    edges), so a neighboring man right beside the blurred woman stays
+    visually clean — the user-visible fix for "the square blurs the man
+    next to her". The rectangle is still processed (so the effect matches
+    the no-mask path); the mask just gates where it lands.
+    """
     H, W = frame.shape[:2]
     x0 = max(0, int(round(box[0])))
     y0 = max(0, int(round(box[1])))
@@ -117,16 +156,494 @@ def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str) -> None:
         return
     roi = frame[y0:y1, x0:x1]
     if mode == "pixel":
-        k = max(2, strength // 12)
+        k = max(4, strength // 10)
         small = cv2.resize(roi, (max(1, bw // k), max(1, bh // k)),
                            interpolation=cv2.INTER_LINEAR)
-        frame[y0:y1, x0:x1] = cv2.resize(small, (bw, bh),
-                                         interpolation=cv2.INTER_NEAREST)
+        blurred = cv2.resize(small, (bw, bh), interpolation=cv2.INTER_NEAREST)
+        blurred = cv2.GaussianBlur(blurred, (5, 5), 0)  # soften block edges
     else:
-        k = max(3, strength | 1)
-        blurred = cv2.GaussianBlur(roi, (k, k), 0)
-        blurred = cv2.GaussianBlur(blurred, (k, k), 0)  # double pass = stronger
+        # Fast strong blur: downscale -> tiny gaussian -> upscale. Visually
+        # equivalent to a huge gaussian kernel (all detail destroyed) at a
+        # fraction of the cost — kernel-71 double-pass on 1080p ROIs made the
+        # blur pass ~10x slower than the encode itself.
+        s = max(2, strength // 12)                 # downscale factor
+        small = cv2.resize(roi, (max(1, bw // s), max(1, bh // s)),
+                           interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (5, 5), 0)
+        blurred = cv2.resize(small, (bw, bh), interpolation=cv2.INTER_LINEAR)
+        k2 = max(3, (strength // 2) | 1)
+        noisy = cv2.blur(roi, (k2, k2))            # grain-matched box blur
+        blurred = cv2.max(blurred, noisy)          # hide banding at ROI edges
+    if alpha >= 0.999:
+        eff = 1.0
+    else:
+        eff = float(min(1.0, max(0.0, alpha)))
+    if mask is not None:
+        # gate the blurred result to the (feathered) person shape.
+        # mask = (mx0, my0, float32 0..1 feathered crop in frame coords),
+        # pre-feathered ONCE at mask refresh (never per frame — feathering
+        # 2M-pixel masks every frame made the blur pass 100x slower).
+        # NOTE: the mask may sit PARTLY OUTSIDE the processed box (motion
+        # compensation translates it with the person between refreshes), so
+        # the blurred window is widened to the union of box+mask and only
+        # the mask's support area is composited.
+        mx0, my0, mf = mask
+        ux0, uy0 = min(x0, mx0), min(y0, my0)
+        ux1 = max(x1, mx0 + mf.shape[1])
+        uy1 = max(y1, my0 + mf.shape[0])
+        # motion-translated masks can poke past the frame edge; clamp the
+        # union window to the frame or the two blur images disagree in size
+        ux0, uy0 = max(0, ux0), max(0, uy0)
+        ux1, uy1 = min(W, ux1), min(H, uy1)
+        bw2, bh2 = ux1 - ux0, uy1 - uy0
+        if bw2 < 4 or bh2 < 4:
+            return
+        roi_big = frame[uy0:uy1, ux0:ux1]
+        # rebuild the blur over the enlarged window (same recipe as above)
+        s = max(2, strength // 12)
+        small = cv2.resize(roi_big, (max(1, bw2 // s), max(1, bh2 // s)),
+                           interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (5, 5), 0)
+        blurred_big = cv2.resize(small, (bw2, bh2), interpolation=cv2.INTER_LINEAR)
+        k2 = max(3, (strength // 2) | 1)
+        noisy_big = cv2.blur(roi_big, (k2, k2))
+        blurred_big = cv2.max(blurred_big, noisy_big)
+        w = np.zeros((bh2, bw2), np.float32)
+        wy0, wx0 = my0 - uy0, mx0 - ux0
+        # mask crop may extend past the union window when the translation
+        # pushed it off-frame; intersect it into the canvas
+        sy0 = max(0, -wy0)
+        sx0 = max(0, -wx0)
+        dy0 = max(0, wy0)
+        dx0 = max(0, wx0)
+        hh = min(mf.shape[0] - sy0, bh2 - dy0)
+        ww = min(mf.shape[1] - sx0, bw2 - dx0)
+        if hh > 0 and ww > 0:
+            w[dy0:dy0 + hh, dx0:dx0 + ww] = \
+                mf[sy0:sy0 + hh, sx0:sx0 + ww]
+        if eff < 0.999:
+            w = w * eff
+        # blendLinear(src1, src2, w1, w2) = src1*w1 + src2*w2:
+        # where the mask is 1 (the person) use the BLURRED image
+        frame[uy0:uy1, ux0:ux1] = cv2.blendLinear(blurred_big, roi_big, w,
+                                                  1.0 - w)
+        return
+    if eff >= 0.999:
         frame[y0:y1, x0:x1] = blurred
+    else:
+        frame[y0:y1, x0:x1] = cv2.addWeighted(blurred, eff, roi, 1.0 - eff, 0)
+
+
+# ------------------------------------------------------------------ person masks
+
+MASK_EVERY = 6          # refresh seg masks every Nth frame (masks persist)
+MASK_DOWNSCALE = 2      # compute masks at half res, upscale for compositing
+_SEG_MODEL: dict = {"model": None, "device": "cpu", "shape": None,
+                    "imgsz": None}
+SEG_IMGSZ = 768
+
+
+def _seg_model(frame_shape: tuple | None = None):
+    """Lazy YOLO-seg (nano) person segmenter, shared across calls
+    (OpenVINO on the Iris Xe when available, IR at the frame's rect
+    aspect so it sees exactly what the PyTorch path sees)."""
+    import ov_accel
+    shp = None
+    if frame_shape is not None:
+        shp = ov_accel.rect_shape(SEG_IMGSZ, frame_shape[1], frame_shape[0])
+    if _SEG_MODEL["model"] is None or (shp and shp != _SEG_MODEL["shape"]):
+        from ultralytics import YOLO
+
+        from common import MODELS_DIR
+        w = MODELS_DIR / "yolo11n-seg.pt"
+        if not w.is_file():
+            YOLO("yolo11n-seg.pt")   # triggers download to cwd/models
+        use = shp or SEG_IMGSZ
+        model, dev = ov_accel.yolo("yolo11n-seg.pt",
+                                   use if ov_accel.ov_device() else SEG_IMGSZ,
+                                   task="segment")
+        _SEG_MODEL.update(model=model, device=dev, shape=shp,
+                          imgsz=(list(use) if (dev != "cpu" and shp)
+                                 else SEG_IMGSZ))
+        print(f"Person segmenter: yolo11n-seg @ {use} on {dev}")
+    return _SEG_MODEL["model"]
+
+
+def _person_masks(frame: np.ndarray, boxes: list[Box],
+                  pad: float = 0.06
+                  ) -> tuple[dict[int, np.ndarray | None], list[tuple]]:
+    """Person-shape masks + forbidden regions for the given boxes at this frame.
+
+    ONE YOLO-seg pass for ALL boxes on this frame (crowd refreshes used to
+    run one seg call per segment — 3-4 s/frame in focus windows). Runs at
+    full resolution (half-res missed FG men on film grain, silently
+    emptying the forbidden list; ~140 ms warm at 1080p, amortized over
+    MASK_EVERY frames).
+
+    Assignment safety (men must never be blurred):
+      * CENTER-CORE rule — a seg instance can only be assigned to a box
+        whose INNER-CORE (middle 60% of the UNPADDED box) contains the
+        seg's center. A padded/EMA-lagged blur box can contain a neighbor
+        standing beside the woman; his center sits in the padding ring,
+        never her core, so he cannot be assigned as "her" even when her
+        own seg instance is missing this frame (dancers occlude each other
+        constantly).
+      * For unassigned boxes, the fallback box-mask stays OUT of every
+        unassigned seg rect (unverified persons = mostly men).
+    Returns:
+      assigned: {index into boxes: uint8 full-frame mask or None}
+      forbidden: rects (x0,y0,x1,y1) of seg detections NOT assigned.
+    """
+    H, W = frame.shape[:2]
+    if not boxes:
+        return {}, []
+    try:
+        model = _seg_model(frame.shape[:2])
+        res = model.predict(frame, classes=[0], conf=0.25,
+                            imgsz=_SEG_MODEL["imgsz"], device=_SEG_MODEL["device"],
+                            verbose=False)
+        masks = res[0].masks
+        boxes_out = res[0].boxes.xyxy.cpu().numpy()
+        if masks is None or len(boxes_out) == 0:
+            return {i: None for i in range(len(boxes))}, []
+        seg_boxes = boxes_out   # full-res coordinates
+    except Exception:
+        return {i: None for i in range(len(boxes))}, []   # rect fallback
+
+    mdata = masks.data.cpu().numpy()   # (n, h, w) 0..1
+    n_seg = len(seg_boxes)
+    assigned: dict[int, np.ndarray | None] = {}
+    used: set[int] = set()
+
+    def core_of(b: Box) -> tuple[float, float, float, float]:
+        """Inner 60% of the UNPADDED box (padded ring excluded)."""
+        x, y, w, h = b
+        mx, my = w * 0.20, h * 0.20
+        return (x + mx, y + my, x + w - mx, y + h - my)
+
+    def in_core(j: int, b: Box) -> bool:
+        sx0, sy0, sx1, sy1 = seg_boxes[j]
+        scx, scy = (sx0 + sx1) / 2.0, (sy0 + sy1) / 2.0
+        cx0, cy0, cx1, cy1 = core_of(b)
+        return cx0 <= scx <= cx1 and cy0 <= scy <= cy1
+
+    def seg_share(j: int, b: Box) -> float:
+        """Fraction of seg instance j's bbox area inside blur box b."""
+        sx0, sy0, sx1, sy1 = seg_boxes[j]
+        ix0, iy0 = max(b[0], sx0), max(b[1], sy0)
+        ix1, iy1 = min(b[0] + b[2], sx1), min(b[1] + b[3], sy1)
+        iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
+        return (iw * ih) / max(1e-6, (sx1 - sx0) * (sy1 - sy0))
+
+    # pass 1: center-in-core containment (one seg per box, unambiguous)
+    for bi, b in enumerate(boxes):
+        cx, cy = b[0] + b[2] / 2.0, b[1] + b[3] / 2.0
+        best_j, best_d = -1, 10 ** 9
+        for j in range(n_seg):
+            if j in used or not in_core(j, b):
+                continue
+            scx, scy = (seg_boxes[j][0] + seg_boxes[j][2]) / 2.0, \
+                       (seg_boxes[j][1] + seg_boxes[j][3]) / 2.0
+            d = (cx - scx) ** 2 + (cy - scy) ** 2
+            if d < best_d:
+                best_d, best_j = d, j
+        if best_j >= 0:
+            used.add(best_j)
+            m = (mdata[best_j] > 0.5).astype(np.uint8) * 255
+            if m.shape[:2] != (H, W):
+                m = cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST)
+            assigned[bi] = m
+        else:
+            assigned[bi] = None
+
+    # pass 2: containment-IoU, still center-in-core (greedy), for boxes
+    # whose own seg went missing this frame. No core-matching seg -> the
+    # box stays UNASSIGNED (fallback mask minus forbidden rects); we never
+    # borrow a neighbor's silhouette just because it overlaps the padding.
+    for bi, b in enumerate(boxes):
+        if assigned[bi] is not None:
+            continue
+        cx, cy = b[0] + b[2] / 2.0, b[1] + b[3] / 2.0
+        best_j, best_score = -1, 0.0
+        for j in range(n_seg):
+            if j in used or not in_core(j, b):
+                continue
+            if seg_share(j, b) < 0.55:
+                continue
+            sx0, sy0, sx1, sy1 = seg_boxes[j]
+            ix0, iy0 = max(b[0], sx0), max(b[1], sy0)
+            ix1, iy1 = min(b[0] + b[2], sx1), min(b[1] + b[3], sy1)
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            if inter <= 0:
+                continue
+            a1 = b[2] * b[3]
+            a2 = max(1e-6, (sx1 - sx0) * (sy1 - sy0))
+            iou = inter / min(a1, a2)
+            scx, scy = (sx0 + sx1) / 2.0, (sy0 + sy1) / 2.0
+            dist = ((cx - scx) ** 2 + (cy - scy) ** 2) ** 0.5
+            score = iou * 2.0 - dist / max(W, 1)
+            if score > best_score:
+                best_score, best_j = score, j
+        if best_j >= 0:
+            used.add(best_j)
+            m = (mdata[best_j] > 0.5).astype(np.uint8) * 255
+            if m.shape[:2] != (H, W):
+                m = cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST)
+            assigned[bi] = m
+
+    # unassigned seg detections = unverified persons (men / background):
+    # every blur (shape mask or box fallback) must stay out of their rects
+    forbidden = [tuple(float(v) for v in seg_boxes[j])
+                 for j in range(n_seg) if j not in used]
+    return assigned, forbidden
+
+
+def _feather_mask(m_uint8: np.ndarray | None,
+                  feather: int = 9) -> tuple | None:
+    """Prepare a seg mask for fast compositing: crop to its bounding box,
+    feather edges once, return (x_offset, y_offset, float32 0..1 crop).
+    None (no seg match) -> None (caller falls back to box-mask)."""
+    if m_uint8 is None:
+        return None
+    ys, xs = np.nonzero(m_uint8)
+    if len(ys) == 0:
+        return None
+    pad = feather + 4
+    H, W = m_uint8.shape[:2]
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(H, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(W, int(xs.max()) + 1 + pad)
+    roi = m_uint8[y0:y1, x0:x1]
+    mf = cv2.GaussianBlur(roi, (feather | 1, feather | 1), 0)
+    return (int(x0), int(y0), mf.astype(np.float32) / 255.0)
+
+
+def _clip_forbidden(mask: tuple, forbidden: list[tuple],
+                    face_rects: list[tuple] | None = None) -> tuple:
+    """Zero a feathered mask crop inside unverified-person rects and any
+    unowned YuNet face rects (men)."""
+    for rects in (forbidden, face_rects or []):
+        if not rects:
+            continue
+        mx0, my0, mf = mask
+        mh, mw = mf.shape[:2]
+        mx1, my1 = mx0 + mw, my0 + mh
+        for (fx0, fy0, fx1, fy1) in rects:
+            gx0, gy0 = max(mx0, int(fx0)), max(my0, int(fy0))
+            gx1, gy1 = min(mx1, int(fx1)), min(my1, int(fy1))
+            if gx1 > gx0 and gy1 > gy0:
+                mf[gy0 - my0:gy1 - my0, gx0 - mx0:gx1 - mx0] = 0.0
+    return mask
+
+
+def _yunet_faces(frame: np.ndarray) -> list[tuple[float, float, float, float]]:
+    """YuNet face rects (x0,y0,x1,y1) on this frame; [] on any failure."""
+    try:
+        import os
+        from common import MODELS_DIR
+        w_path = MODELS_DIR.parent / ".deepface" / "weights" / \
+            "face_detection_yunet_2023mar.onnx"
+        if not w_path.is_file():
+            import os as _os
+            cand = _os.path.expanduser("~") + "/.deepface/weights/" \
+                "face_detection_yunet_2023mar.onnx"
+            w_path = Path(cand)
+        if not w_path.is_file():
+            return []
+        H, W = frame.shape[:2]
+        det = cv2.FaceDetectorYN_create(str(w_path), "", (W, H),
+                                        score_threshold=0.6)
+        ok, faces = det.detect(frame)
+        out = []
+        if faces is not None:
+            for f in faces:
+                x, y, w, h = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                out.append((x, y, x + w, y + h))
+        return out
+    except Exception:
+        return []
+
+
+_YUNET_T = {"det": None, "frame": None}
+
+
+def _yunet_faces_cached(frame: np.ndarray):
+    """Reuse the detector object (construction is expensive)."""
+    try:
+        import os
+        cand = os.path.expanduser("~") + "/.deepface/weights/" \
+            "face_detection_yunet_2023mar.onnx"
+        if not Path(cand).is_file():
+            return []
+        H, W = frame.shape[:2]
+        if _YUNET_T["det"] is None:
+            _YUNET_T["det"] = cv2.FaceDetectorYN_create(
+                cand, "", (W, H), score_threshold=0.6)
+        det = _YUNET_T["det"]
+        if _YUNET_T["frame"] != (W, H):
+            det.setInputSize((W, H))
+            _YUNET_T["frame"] = (W, H)
+        ok, faces = det.detect(frame)
+        out = []
+        if faces is not None:
+            for f in faces:
+                x, y, w, h = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                out.append((x, y, x + w, y + h))
+        return out
+    except Exception:
+        return []
+
+
+def _clip_faces(mask: tuple, face_rects: list[tuple],
+                own_faces: list[tuple]) -> tuple:
+    """Zero a feathered mask crop inside unowned face rects (YuNet)."""
+    if not face_rects:
+        return mask
+    mx0, my0, mf = mask
+    mh, mw = mf.shape[:2]
+    mx1, my1 = mx0 + mw, my0 + mh
+    for (fx0, fy0, fx1, fy1) in face_rects:
+        gx0, gy0 = max(mx0, int(fx0)), max(my0, int(fy0))
+        gx1, gy1 = min(mx1, int(fx1)), min(my1, int(fy1))
+        if gx1 > gx0 and gy1 > gy0:
+            mf[gy0 - my0:gy1 - my0, gx0 - mx0:gx1 - mx0] = 0.0
+    return mask
+
+
+def _box_mask(box: Box, forbidden: list[tuple], W: int, H: int,
+              feather: int = 5, face_rects: list[tuple] | None = None
+              ) -> tuple:
+    """Rectangle fallback as a MASK: ones over the padded box, zeroed inside
+    unverified-person rects AND unowned YuNet face rects. The old naked
+    rectangle could cover the man standing next to the unverified woman;
+    this one never paints into his silhouette or his face."""
+    x, y, w, h = box
+    px, py = w * 0.04, h * 0.04
+    x0 = max(0, int(x - px))
+    y0 = max(0, int(y - py))
+    x1 = min(W, int(x + w + px))
+    y1 = min(H, int(y + h + py))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    m = np.ones((y1 - y0, x1 - x0), np.uint8) * 255
+    for rects in (forbidden, face_rects or []):
+        for (fx0, fy0, fx1, fy1) in rects:
+            gx0, gy0 = max(x0, int(fx0)), max(y0, int(fy0))
+            gx1, gy1 = min(x1, int(fx1)), min(y1, int(fy1))
+            if gx1 > gx0 and gy1 > gy0:
+                m[gy0 - y0:gy1 - y0, gx0 - x0:gx1 - x0] = 0
+    mf = cv2.GaussianBlur(m, (feather | 1, feather | 1), 0)
+    return (x0, y0, mf.astype(np.float32) / 255.0)
+
+
+
+def merge_intervals(ivs: list[tuple[int, int]], hold_frames: int = 0
+                    ) -> list[list[int]]:
+    """Merge [start, end] frame intervals; extend ends by hold_frames
+    (hysteresis) first so near intervals fuse instead of flickering."""
+    ext = sorted((int(s), int(e) + int(hold_frames)) for s, e in ivs)
+    out: list[list[int]] = []
+    for s, e in ext:
+        if out and s <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def build_focus_additions(segments: list["Segment"], fps: float,
+                          min_uids: int = FOCUS_MIN_UIDS,
+                          keep_top: int = 3,
+                          window_sec: float = FOCUS_WINDOW_SEC,
+                          bounds: list[int] | None = None
+                          ) -> tuple[list["Segment"], list[dict]]:
+    """Focus-mode: find crowd windows where >= min_uids distinct blur tracks
+    are active within a sliding window; in those windows blur ALL tracks
+    wholesale except the `keep_top` largest-area (principal) ones.
+
+    Returns (extra_segments, window_report). Extra segments reuse the track's
+    own uid so pass-2 ramps/EMA treat original + wholesale coverage as one
+    continuous blur. Covers the flicker of briefly-detected background women
+    in high-motion crowd shots.
+
+    `bounds` (scene_cuts authority): windows are built scene-aligned
+    (start clamped into the scene of its first frame) and every extra
+    segment is clamped to its owning scene, so wholesale coverage can
+    never bleed blur into the next/previous shot.
+    """
+    if not segments:
+        return [], []
+    win = max(2, int(window_sec * fps))
+    by_uid: dict[int, list[Segment]] = {}
+    for s in segments:
+        by_uid.setdefault(s.uid, []).append(s)
+    last_end = max(s.end for s in segments)
+    first_start = min(s.start for s in segments)
+    extra: list[Segment] = []
+    report: list[dict] = []
+
+    w0 = first_start
+    while w0 <= last_end:
+        w1 = w0 + win
+        if bounds:
+            from scene_cuts import clamp_span
+            w0c, w1c = clamp_span(w0, w1 - 1, bounds)
+            w1 = w1c + 1
+            w0 = w0c
+        active = {uid for uid, segs in by_uid.items()
+                  if any(sg.start <= w1 and sg.end >= w0 for sg in segs)}
+        if len(active) >= min_uids:
+            # rank tracks by max box area inside the window (principal first)
+            def max_area(uid: int) -> float:
+                best = 0.0
+                for sg in by_uid[uid]:
+                    if sg.end < w0 or sg.start > w1:
+                        continue
+                    a0 = sg.box0[2] * sg.box0[3]
+                    a1 = sg.box1[2] * sg.box1[3]
+                    best = max(best, a0, a1)
+                return best
+            ranked = sorted(active, key=max_area, reverse=True)
+            principals = set(ranked[:keep_top])
+            mid = (w0 + w1) // 2
+            covered = 0
+            for uid in active:
+                if uid in principals:
+                    continue
+                # nearest own segment to the window mid -> its box there
+                # (0 distance when mid lies inside the segment; the old key
+                # was negated and picked the FARTHEST segment)
+                sg = min(by_uid[uid],
+                         key=lambda g: 0 if g.start <= mid <= g.end
+                         else min(abs(mid - g.start), abs(mid - g.end)))
+                t = 0.0 if sg.end <= sg.start else (
+                    min(1.0, max(0.0, (mid - sg.start) / (sg.end - sg.start))))
+                box = tuple(float(np.interp(t, [0, 1], [sg.box0[i], sg.box1[i]]))
+                            for i in range(4))
+                extra.append(Segment(uid, w0, w1 - 1, box, box, 1.0,
+                                     scene=w0))
+                covered += 1
+            report.append({"window_frames": [int(w0), int(w1)],
+                           "window_sec": [round(w0 / fps, 1), round(w1 / fps, 1)],
+                           "tracks": len(active),
+                           "wholesale_covered": covered,
+                           "principals_kept": sorted(principals)})
+            w0 = w1  # continue after this window (merged windows chain below)
+        else:
+            w0 += win // 2   # 50% overlap scan
+    # merge adjacent same-uid extra segments into one continuous cover
+    extra.sort(key=lambda s: (s.uid, s.start))
+    merged: list[Segment] = []
+    for s in extra:
+        if merged and merged[-1].uid == s.uid and s.start <= merged[-1].end + 1 \
+                and merged[-1].scene == s.scene:
+            m = merged[-1]
+            merged[-1] = Segment(m.uid, m.start, max(m.end, s.end),
+                                 m.box0, s.box1, 1.0, scene=m.scene)
+        else:
+            merged.append(s)
+    return merged, report
 
 
 # --------------------------------------------------------------------------- encoder
@@ -161,30 +678,55 @@ class PersonDetector:
 
     def __init__(self, weights: str = "yolo11n.pt", conf: float = 0.35, imgsz: int = 480):
         from ultralytics import YOLO
+
+        import ov_accel
         self.conf = conf
         self.imgsz = imgsz
         target = MODELS_DIR / weights
-        if target.is_file():
-            self.model = YOLO(str(target))
-        else:
+        if not target.is_file():
             MODELS_DIR.mkdir(parents=True, exist_ok=True)
             try:
-                self.model = YOLO(str(target))  # auto-downloads to path
+                YOLO(str(target))  # auto-downloads to path
                 print(f"YOLO weights cached at {target}")
             except Exception:
                 print("Could not pre-place weights in models/, using default download")
-                self.model = YOLO(weights)
+        # Iris Xe via OpenVINO when available (HALAL_ACCEL=off -> PyTorch
+        # CPU). The IR is built lazily for the first frame's aspect ratio.
+        self.weights = weights
+        self.model = None
+        self.device = "cpu"
+        self._shape = None
+        self._ov = ov_accel.ov_device()   # accelerator fixed at creation
+
+    def _ensure(self, frame: np.ndarray):
+        H, W = frame.shape[:2]
+        import ov_accel
+        shp = ov_accel.rect_shape(self.imgsz, W, H)
+        if self.model is None or shp != self._shape:
+            if self._ov is None:
+                self.model, self.device = ov_accel.yolo_torch(self.weights)
+            else:
+                self.model, self.device = ov_accel.yolo(self.weights, shp,
+                                                        task="detect")
+            self._shape = shp
+            print(f"Person detector: {self.weights} @ {shp[1]}x{shp[0]} "
+                  f"on {self.device}")
 
     def detect(self, frame: np.ndarray) -> list[tuple[Box, float]]:
+        self._ensure(frame)
         res = self.model.predict(
-            frame, classes=[0], conf=self.conf, imgsz=self.imgsz,
-            device="cpu", verbose=False,
+            frame, classes=[0], conf=self.conf,
+            imgsz=list(self._shape) if self.device != "cpu" else self.imgsz,
+            device=self.device, verbose=False,
         )
         out: list[tuple[Box, float]] = []
         for b in res[0].boxes:
             x1, y1, x2, y2 = (float(v) for v in b.xyxy[0].tolist())
             out.append(((x1, y1, x2 - x1, y2 - y1), float(b.conf[0])))
         return out
+
+
+_GENDER_LOADED_MSG = {"done": False}
 
 
 class GenderClassifier:
@@ -200,79 +742,237 @@ class GenderClassifier:
         self.failed = False
         self.count = 0
         self.errors = 0
+        self._runner = None
+        self._pf = None
 
     def _lazy(self):
+        """deepface face extraction (YuNet + alignment) + gender runner.
+        The gender network itself runs batched via ov_accel (Iris Xe when
+        available, TensorFlow CPU otherwise)."""
         if self._deepface is None and not self.failed:
             try:
-                from deepface import DeepFace  # weights download on first call
-                self._deepface = DeepFace
-                print("deepface gender model loaded")
+                from deepface.modules import detection, preprocessing
+
+                import ov_accel
+                self._runner = ov_accel.gender_runner()
+                self._deepface = (detection, preprocessing)
+                if not _GENDER_LOADED_MSG["done"]:
+                    print("deepface gender model loaded "
+                          f"({ov_accel.describe()})")
+                    _GENDER_LOADED_MSG["done"] = True
             except Exception as e:
                 self.failed = True
                 print(f"deepface unavailable ({type(e).__name__}: {e})")
                 print("-> FAIL-OPEN: gender unknown, NO ONE will be blurred")
         return self._deepface
 
-    def classify(self, crop_bgr: np.ndarray) -> tuple[str | None, float]:
-        """Classify a person-box crop. Returns ("Woman"|"Man"|None, conf 0..1)."""
-        self.count += 1
-        if crop_bgr.size == 0 or crop_bgr.shape[0] < 32 or crop_bgr.shape[1] < 32:
-            self.errors += 1
-            return None, 0.0
+    @staticmethod
+    def _shrink_for_gender(crop_bgr: np.ndarray, max_side: int = 320) -> np.ndarray:
+        """Downscale large person crops before face+gender (detector speed)."""
+        h, w = crop_bgr.shape[:2]
+        m = max(h, w)
+        if m <= max_side:
+            return crop_bgr
+        scale = max_side / float(m)
+        nw, nh = max(32, int(w * scale)), max(32, int(h * scale))
+        return cv2.resize(crop_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+
+    # A face counts as THIS person's only if its centre sits in the middle
+    # band of the person crop. In crowds a YOLO box often contains a
+    # neighbour's face near its edge; voting on it would give one person
+    # another person's gender (a woman's face behind a man -> man blurred).
+    OWN_FACE_X_BAND = (0.20, 0.80)
+
+    @classmethod
+    def _owned_face(cls, results: list, img: np.ndarray):
+        """Largest detected face whose centre lies in the crop's middle
+        horizontal band; None when every face is off-centre."""
+        h, w = img.shape[:2]
+        lo, hi = cls.OWN_FACE_X_BAND
+        best, best_area = None, -1.0
+        for r in results:
+            reg = r.get("region") or {}
+            try:
+                fx, fw = float(reg["x"]), float(reg["w"])
+                fh = float(reg.get("h", fw))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if fw <= 0 or fh <= 0 or fw >= w * 0.98:
+                # no usable region (deepface returns the full image when no
+                # face was located) -> not an owned face
+                continue
+            cx = (fx + fw / 2.0) / max(1.0, w)
+            if not (lo <= cx <= hi):
+                continue
+            if fw * fh > best_area:
+                best, best_area = r, fw * fh
+        return best
+
+    def _face_input(self, view_bgr: np.ndarray) -> np.ndarray | None:
+        """YuNet + align on one view -> the OWNED face as the gender
+        network's 224x224 BGR 0..1 input (exactly deepface.analyze's
+        preprocessing), or None when no owned face is found."""
+        detection, preprocessing = self._deepface
+        img = self._shrink_for_gender(view_bgr)
+        try:
+            objs = detection.extract_faces(
+                img_path=img, detector_backend="yunet",
+                enforce_detection=True, grayscale=False, align=True,
+                expand_percentage=0, anti_spoofing=False)
+        except Exception:
+            return None
+        wrapped = [{"region": o.get("facial_area") or {}, "_o": o}
+                   for o in objs]
+        own = self._owned_face(wrapped, img)
+        if own is None:
+            return None
+        face = own["_o"].get("face")
+        if face is None or face.shape[0] == 0 or face.shape[1] == 0:
+            return None
+        face = face[:, :, ::-1]  # rgb -> bgr (as deepface.analyze)
+        return preprocessing.resize_image(img=face, target_size=(224, 224))[0]
+
+    def _views(self, crop_bgr: np.ndarray) -> list[np.ndarray]:
+        H = crop_bgr.shape[0]
+        # Faces sit in the upper part of YOLO person boxes; a taller second
+        # view retries partial faces on film grain (wedding bride miss).
+        views = []
+        for frac in (0.55, 0.70):
+            u = crop_bgr[: max(32, int(H * frac)), :]
+            if u.shape[0] >= 32 and u.shape[1] >= 32:
+                views.append(u)
+        return views or [crop_bgr]
+
+    def classify_many(self, crops: list[np.ndarray]
+                      ) -> list[tuple[str | None, float]]:
+        """Classify several person crops with ONE batched gender call.
+
+        Decision rules are identical to the historical per-crop path:
+          * a view with owned face and Woman >= threshold -> Woman
+          * Man counts only at P >= 0.85 (weak Man = uncertain, grain)
+          * Woman below threshold -> uncertain (None) with its P
+          * no owned face in any view -> uncertain (fail-open)
+        """
+        out: list[tuple[str | None, float]] = [(None, 0.0)] * len(crops)
         m = self._lazy()
         if m is None:
+            return out
+        faces: list[np.ndarray] = []
+        slots: list[list[int | None]] = []   # per crop: face index per view
+        for crop in crops:
+            per_view: list[int | None] = []
+            if crop is None or crop.size == 0 or crop.shape[0] < 32 \
+                    or crop.shape[1] < 32:
+                slots.append(per_view)
+                continue
+            for view in self._views(crop):
+                f = self._face_input(view)
+                if f is None:
+                    per_view.append(None)
+                else:
+                    per_view.append(len(faces))
+                    faces.append(f)
+            slots.append(per_view)
+        probs = None
+        if faces:
+            try:
+                # decision boundaries on P(Woman): argmax 0.5, Woman vote
+                # threshold, Man veto 0.85 (P(W)=0.15), early-stop 0.95
+                # (P(W)=0.05). Faces near any of them get exact FP32.
+                bnds = (0.5, float(self.threshold), 0.15, 0.05)
+                probs = np.asarray(self._runner(np.stack(faces), bnds),
+                                   dtype=np.float32).reshape(len(faces), -1)
+            except Exception as e:
+                print(f"gender inference failed ({type(e).__name__}: {e}) "
+                      f"-> uncertain")
+                probs = None
+        labels = ("Woman", "Man")
+        for ci, per_view in enumerate(slots):
+            best_woman: float | None = None
+            best_man: float | None = None
+            decided = None
+            for fi in per_view:
+                if fi is None or probs is None:
+                    continue
+                p = probs[fi][:2]
+                k = int(np.argmax(p))
+                dom, conf = labels[k], float(p[k])
+                if conf > 1.0:
+                    conf /= 100.0
+                if dom == "Woman":
+                    if conf >= self.threshold:
+                        decided = ("Woman", conf)
+                        break
+                    if best_woman is None or conf > best_woman:
+                        best_woman = conf
+                elif conf >= 0.85:
+                    if best_man is None or conf > best_man:
+                        best_man = conf
+                if best_man is not None and best_man >= 0.95:
+                    break
+            if decided is not None:
+                out[ci] = decided
+            elif best_woman is not None:
+                out[ci] = (None, best_woman)
+            elif best_man is not None:
+                out[ci] = ("Man", best_man)
+            else:
+                out[ci] = (None, 0.0)
+        return out
+
+    # ---- per-frame prefetch: callers that will classify several boxes of
+    # the SAME frame one by one (sparse detect) call prefetch() first so all
+    # faces go through the GPU in one batch; classify(crop) then hits the
+    # cache. The cache holds a reference to the frame so its memory (and the
+    # crop pointers used as keys) cannot be recycled while cached.
+    def prefetch(self, frame: np.ndarray, boxes: list[Box]) -> None:
+        crops = [self.person_crop(frame, b) for b in boxes]
+        res = self.classify_many(crops)
+        cache = {}
+        for c, r in zip(crops, res):
+            k = self._crop_key(c, frame)
+            if k is not None:
+                cache[k] = r
+        self._pf = (frame, cache)
+
+    def clear_prefetch(self) -> None:
+        self._pf = None
+
+    @staticmethod
+    def _crop_key(crop: np.ndarray, frame: np.ndarray):
+        if crop is None or crop.base is not frame or crop.size == 0:
+            return None
+        off = crop.__array_interface__["data"][0] - \
+            frame.__array_interface__["data"][0]
+        return (off, crop.shape)
+
+    def classify(self, crop_bgr: np.ndarray) -> tuple[str | None, float]:
+        """Classify a person-box crop. Returns ("Woman"|"Man"|None, conf 0..1).
+
+        Live film grain / crowds: whole-body or OpenCV-face fallbacks bias
+        hard toward Man, so only an OWNED, aligned YuNet face votes; weak
+        Man is uncertain (fail-open)."""
+        self.count += 1
+        if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.shape[0] < 32 \
+                or crop_bgr.shape[1] < 32:
             self.errors += 1
             return None, 0.0
+        pf = getattr(self, "_pf", None)
+        if pf is not None:
+            k = self._crop_key(crop_bgr, pf[0])
+            if k is not None and k in pf[1]:
+                res = pf[1][k]
+                if res[0] is None and res[1] == 0.0:
+                    self.errors += 1
+                return res
         try:
-            # deepface >=0.0.90: Gender model via analyze(), not represent().
-            # NOTE: deepface expects numpy arrays in BGR (OpenCV order) -
-            # pass the crop as-is, do NOT convert to RGB.
-            # Strategy: hand deepface the FULL person-box crop and let its
-            # own detector find + align the face. Do NOT pre-crop to the
-            # "face region" - that cuts off chins and breaks the detector.
-            res = None
-            try:
-                res = m.analyze(
-                    img_path=crop_bgr,
-                    actions=["gender"],
-                    detector_backend="opencv",
-                    enforce_detection=True,
-                    silent=True,
-                )
-            except Exception:
-                res = None
-            if not res:
-                # fallback: whole crop as-is (skip detection)
-                res = m.analyze(
-                    img_path=crop_bgr,
-                    actions=["gender"],
-                    detector_backend="skip",
-                    enforce_detection=False,
-                    silent=True,
-                )
-            if isinstance(res, dict):
-                res = [res]
-            if not res:
-                self.errors += 1
-                return None, 0.0
-            r0 = res[0]
-            scores = r0.get("gender") or {}
-            dom = r0.get("dominant_gender")
-            if dom is None or not scores:
-                self.errors += 1
-                return None, 0.0
-            conf = float(scores.get(dom, 0.0))
-            # deepface returns percentages (0..100) - normalize to 0..1
-            if conf > 1.0:
-                conf /= 100.0
-            if dom == "Woman" and conf < self.threshold:
-                # not confident enough to call it Woman -> uncertain, not Man
-                # (avoid wrongful Man votes on borderline crops)
-                return None, conf
-            return dom, conf
+            res = self.classify_many([crop_bgr])[0]
         except Exception:
             self.errors += 1
             return None, 0.0
+        if res[0] is None and res[1] == 0.0:
+            self.errors += 1
+        return res
 
     def person_crop(self, frame_bgr: np.ndarray, box: Box) -> np.ndarray:
         """Full person-box crop (clamped to frame). deepface's own detector
@@ -308,6 +1008,15 @@ class Segment:
     box0: Box
     box1: Box
     conf: float
+    scene: int = -1     # first frame of the owning scene (-1 = unknown)
+
+    def __post_init__(self):
+        # Legacy call sites construct Segment positionally; default scene to
+        # the segment's own start when not provided (blur_pass treats
+        # scene<0 as "no boundary info" and keeps old behavior).
+        if self.scene < 0:
+            self.scene = self.start
+
 
 
 @dataclass
@@ -323,14 +1032,49 @@ class TrackAudit:
     confs_woman: list = field(default_factory=list)   # P(Woman) per Woman vote
     confs_man: list = field(default_factory=list)     # P(Male) per Man vote
     det_frames: list = field(default_factory=list)    # distinct detection frames
+    best_woman_crop: object | None = None             # np.ndarray | None
+    best_woman_conf: float = 0.0
+    woman_crops: list = field(default_factory=list)   # up to 3 (score, crop)
+    wd14_note: str = ""
 
-    def add_vote(self, label: str | None, conf: float, frame_idx: int) -> None:
+    def add_vote(self, label: str | None, conf: float, frame_idx: int,
+                 crop_bgr=None, gate_crop=None) -> None:
         self.detections += 1
         self.votes[label or "uncertain"] += 1
         self.conf_sum += conf
         self.conf_max = max(self.conf_max, conf)
         if label == "Woman":
             self.confs_woman.append(conf)
+            # Keep up to 3 temporally spaced BODY crops for the WD14/fitna
+            # gate (gate_crop). Head-only crops miss curve tags.
+            gcrop = gate_crop if gate_crop is not None else crop_bgr
+            if gcrop is not None:
+                ch, cw = gcrop.shape[:2]
+                side = min(ch, cw)
+                entry = (frame_idx, side, conf, gcrop.copy())
+                if not self.woman_crops:
+                    self.woman_crops = [entry]
+                else:
+                    # replace nearest frame if within 8 frames; else append
+                    near_i = None
+                    for i, (fi, *_rest) in enumerate(self.woman_crops):
+                        if abs(fi - frame_idx) <= 8:
+                            near_i = i
+                            break
+                    if near_i is not None:
+                        old = self.woman_crops[near_i]
+                        if side + 0.01 * conf >= old[1] + 0.01 * old[2]:
+                            self.woman_crops[near_i] = entry
+                    else:
+                        self.woman_crops.append(entry)
+                    # keep at most 3, preferring spread + size
+                    if len(self.woman_crops) > 3:
+                        self.woman_crops.sort(key=lambda x: -x[1])
+                        self.woman_crops = self.woman_crops[:3]
+                self.woman_crops.sort(key=lambda x: x[0])
+                best = max(self.woman_crops, key=lambda x: x[1] + 0.01 * x[2])
+                self.best_woman_conf = best[2]
+                self.best_woman_crop = best[3]
         elif label == "Man":
             self.confs_man.append(conf)
         if frame_idx not in self.det_frames:
@@ -358,6 +1102,7 @@ class TrackAudit:
             #  * mean P(Woman) across votes >= 0.90
             #  * HARD VETO: any single Man vote with P >= 0.90 kills the track
             #  * track must span >= 2 distinct detection frames
+            #  * FINAL GATE: WD14 1girl must clearly beat 1boy
             man_peak = max(self.confs_man) if self.confs_man else 0.0
             woman_mean = (sum(self.confs_woman) / w) if w else 0.0
             if m and man_peak >= ANIME_MAN_VETO_CONF:
@@ -369,8 +1114,42 @@ class TrackAudit:
                                  f"< {ANIME_MIN_DETS})")
                 return "skip"
             if w >= ANIME_MIN_VOTES and woman_mean >= ANIME_MIN_MEAN_PWOMAN:
+                from anime_models import confirm_woman_wd14
+                crops = ([c for *_, c in self.woman_crops]
+                         or ([self.best_woman_crop]
+                             if self.best_woman_crop is not None else []))
+                if len(crops) < ANIME_WD14_MIN_CROPS:
+                    self.best_woman_crop = None
+                    self.woman_crops = []
+                    self.decision = (f"skip (only {len(crops)} WD14 crops "
+                                     f"< {ANIME_WD14_MIN_CROPS})")
+                    return "skip"
+                notes = []
+                ok_all = True
+                for crop in crops:
+                    ok, pg, pb, note = confirm_woman_wd14(
+                        crop,
+                        min_girl=ANIME_WD14_MIN_GIRL,
+                        margin=ANIME_WD14_GIRL_MARGIN,
+                        min_side=ANIME_WD14_MIN_SIDE,
+                        require_fitna=ANIME_REQUIRE_FITNA,
+                        min_fitna=ANIME_MIN_FITNA)
+                    notes.append(note)
+                    if not ok:
+                        ok_all = False
+                        self.wd14_note = note
+                        break
+                else:
+                    self.wd14_note = (f"{notes[0]} (n={len(crops)} crops)"
+                                     if notes else "no crop")
+                # free crop memory after the gate
+                self.best_woman_crop = None
+                self.woman_crops = []
+                if not ok_all or not notes:
+                    self.decision = f"skip ({self.wd14_note or 'WD14 no crop'})"
+                    return "skip"
                 self.decision = (f"blur (anime: Woman {w}x mean P={woman_mean:.2f} "
-                                 f">= {ANIME_MIN_MEAN_PWOMAN}, no man veto, "
+                                 f">= {ANIME_MIN_MEAN_PWOMAN}, {self.wd14_note}, "
                                  f"{len(self.det_frames)} det-frames)")
                 return "blur"
             if w < ANIME_MIN_VOTES:
@@ -475,7 +1254,18 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
     if args.style == "anime":
         from anime_models import AnimeFaceDetector, AnimeGenderClassifier
         detector = AnimeFaceDetector(conf=args.conf, imgsz=args.imgsz)
-        classifier = AnimeGenderClassifier(threshold=args.gender_threshold)
+        if getattr(args, "anime_body_fusion", False):
+            # body-fused classifier: face model + hair heuristic (+ optional
+            # danbooru tagger via HALAL_ANIME_TAGGER=1) - recovers tiny/
+            # androgynous faces that the head-only model misses
+            import os
+
+            from anime_models import AnimeFusedGenderClassifier
+            classifier = AnimeFusedGenderClassifier(
+                threshold=args.gender_threshold,
+                use_tagger=bool(os.environ.get("HALAL_ANIME_TAGGER")))
+        else:
+            classifier = AnimeGenderClassifier(threshold=args.gender_threshold)
     else:
         detector = PersonDetector(args.yolo_weights, args.conf, args.imgsz)
         classifier = GenderClassifier(args.gender_threshold)
@@ -550,20 +1340,35 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
                     continue
                 close_track(pi_pos, idx)
 
-            # open/update tracks; classify each detection once
+            # open/update tracks; classify each detection once (all live
+            # boxes of this frame batched through the gender model first)
+            if args.style != "anime" and hasattr(classifier, "prefetch") \
+                    and boxes:
+                classifier.prefetch(frame, boxes)
             for j, m in enumerate(mapping):
                 box, conf = dets[j]
                 vote_crop = extract_face_or_person(classifier, frame, box, args.style)
+                label, gconf = classifier.classify(vote_crop)
+                gate_crop = None
+                if args.style == "anime" and label == "Woman":
+                    # torso crop for fitna/curve WD14 gate
+                    bb = AnimeGenderClassifier.face_to_character_box(
+                        box, W, H,
+                        width_scale=args.anime_body_width_scale,
+                        height_scale=args.anime_body_height_scale)
+                    bx, by, bw, bh = (int(v) for v in bb)
+                    gate_crop = frame[max(0, by):min(H, by + bh),
+                                      max(0, bx):min(W, bx + bw)]
                 if m >= 0 and m in matched_prev:
                     uid = t_uid[m]
-                    audits[uid].add_vote(*classifier.classify(vote_crop), idx)
+                    audits[uid].add_vote(label, gconf, idx, vote_crop, gate_crop)
                     # close the previous piece (last det -> now)
                     segments.append(Segment(uid, t_det[m], idx, t_box[m], box, conf))
                 else:
                     uid = next_uid
                     next_uid += 1
                     audits[uid] = TrackAudit(uid=uid, first_frame=idx, last_frame=idx)
-                    audits[uid].add_vote(*classifier.classify(vote_crop), idx)
+                    audits[uid].add_vote(label, gconf, idx, vote_crop, gate_crop)
                 n_uid.append(uid)
                 n_box.append(box)
                 n_det.append(idx)
@@ -571,6 +1376,8 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
 
             t_uid, t_box, t_det, t_conf = n_uid, n_box, n_det, n_conf
             prev_boxes = boxes
+            if hasattr(classifier, "clear_prefetch"):
+                classifier.clear_prefetch()
         idx += 1
         pbar.update(1)
     pbar.close()
@@ -578,6 +1385,52 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
     # close remaining open tracks
     for pi_pos in range(len(t_uid)):
         close_track(pi_pos, idx)
+
+    # Anime: mid-frame WD14 recheck on the LARGEST face in frame.
+    # Stored vote-crops can be a lucky feminine angle of a male; the
+    # dominant face at mid-track is a second independent gate.
+    if args.style == "anime":
+        from anime_models import AnimeGenderClassifier, confirm_woman_wd14
+        print("WD14 mid-frame recheck on blur candidates...")
+        n_revoked = 0
+        for uid, a in audits.items():
+            if not a.decision.startswith("blur"):
+                continue
+            mid = ((a.first_frame or 0) + (a.last_frame or 0)) // 2
+            cap.set(cv2.CAP_PROP_POS_FRAMES, mid)
+            ok, frame = cap.read()
+            if not ok:
+                a.decision = "skip (WD14 recheck: no frame)"
+                n_revoked += 1
+                continue
+            faces = detector.detect(frame)
+            if not faces:
+                a.decision = "skip (WD14 recheck: no face)"
+                n_revoked += 1
+                continue
+            box, _ = max(faces, key=lambda d: d[0][2] * d[0][3])
+            crop = AnimeGenderClassifier.head_crop(frame, box)
+            # Body crop for fitna/curves (head-only misses silhouette tags)
+            body = AnimeGenderClassifier.face_to_character_box(
+                box, frame.shape[1], frame.shape[0],
+                width_scale=args.anime_body_width_scale,
+                height_scale=args.anime_body_height_scale)
+            bx, by, bw, bh = (int(v) for v in body)
+            H0, W0 = frame.shape[:2]
+            body_crop = frame[max(0, by):min(H0, by + bh),
+                              max(0, bx):min(W0, bx + bw)]
+            ok2, _pg, _pb, note = confirm_woman_wd14(
+                body_crop if body_crop.size else crop,
+                min_girl=ANIME_WD14_MIN_GIRL,
+                margin=ANIME_WD14_GIRL_MARGIN,
+                min_side=ANIME_WD14_MIN_SIDE,
+                require_fitna=ANIME_REQUIRE_FITNA,
+                min_fitna=ANIME_MIN_FITNA)
+            if not ok2:
+                a.decision = f"skip (WD14 recheck: {note})"
+                a.wd14_note = note
+                n_revoked += 1
+        print(f"WD14 recheck revoked {n_revoked} blur track(s)")
 
     # keep only segments of tracks decided "blur"
     blurred_uids = {uid for uid, a in audits.items() if a.decision.startswith("blur")}
@@ -600,8 +1453,13 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
         "min_mean_p_woman": ANIME_MIN_MEAN_PWOMAN,
         "man_veto_conf": ANIME_MAN_VETO_CONF,
         "min_det_frames": ANIME_MIN_DETS,
-        "rationale": "bishounen protection: feminine males score high "
-                     "P(Woman); every bar exists to prevent male blurs",
+        "wd14_min_girl": ANIME_WD14_MIN_GIRL,
+        "wd14_girl_margin": ANIME_WD14_GIRL_MARGIN,
+        "wd14_min_side": ANIME_WD14_MIN_SIDE,
+        "require_fitna": ANIME_REQUIRE_FITNA,
+        "min_fitna": ANIME_MIN_FITNA,
+        "rationale": "blur ONLY high-fitna curved anime girls; men never; "
+                     "ordinary/manager girls skipped via WD14 curve score",
     } if args.style == "anime" else None
     audit_doc = {
         "policy": {
@@ -633,6 +1491,7 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
                 "man": [round(c, 3) for c in a.confs_man],
             },
             "det_frames_count": len(a.det_frames),
+            "wd14": a.wd14_note or None,
             "decision": a.decision,
         })
     audit_out.parent.mkdir(parents=True, exist_ok=True)
@@ -648,38 +1507,224 @@ def detect_pass(cap, total: int, fps: float, args, audit_out: Path):
 # --------------------------------------------------------------------------- pass 2
 
 def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
-              W: int, H: int, fps: float, total: int) -> int:
+              W: int, H: int, fps: float, total: int,
+              bounds: list[int] | None = None) -> int:
     by_frame: dict[int, list[Segment]] = {}
     for s in segments:
         by_frame.setdefault(s.start, []).append(s)
 
-    running: list[Segment] = []
+    # --- blur UX precompute -------------------------------------------------
+    # 0) scene-clamp safety net: EVERY segment (detect, cleanup, recall,
+    #    focus-mode) is forced inside the scene it belongs to, and each
+    #    segment remembers its scene so the hold cannot wander across a cut.
+    if bounds:
+        from scene_cuts import clamp_segments, scene_of
+        clamp_segments(segments, bounds, last_frame=int(total - 1) if total else None)
+        for s in segments:
+            s0, _ = scene_of(s.start, bounds)
+            s.scene = int(s0)
+
+    # 1) hysteresis: extend each segment by BLUR_HOLD_SEC (and re-merge) so
+    #    the blur lingers ~0.5s after a woman leaves before dropping.
+    #    Hold is intersected with the owning scene: [start, end+hold] can
+    #    never cross the next scene boundary (root cause of "blur starts in
+    #    the scene BEFORE the women").
+    hold = int(round(BLUR_HOLD_SEC * fps))
+    ramp = max(1, int(round(BLUR_RAMP_SEC * fps)))
+    if bounds:
+        def hold_iv(s: Segment) -> tuple[int, int]:
+            _s0, s1 = scene_of(s.start, bounds)
+            return (s.start, min(s.end + hold, s1 - 1,
+                                 int(total - 1) if total else s.end + hold))
+    else:
+        def hold_iv(s: Segment) -> tuple[int, int]:
+            return (s.start, s.end + hold)
+    ext_ivs = merge_intervals([hold_iv(s) for s in segments])
+    # map uid -> its segments (extended intervals re-pair with nearest uid)
+    uid_ivs: dict[int, list[list[int]]] = {}
+    for s in segments:
+        a, b = hold_iv(s)
+        ivs = uid_ivs.setdefault(s.uid, [])
+        for iv in ivs:
+            if a <= iv[1] + 1 and b >= iv[0] - 1:
+                iv[0], iv[1] = min(iv[0], a), max(iv[1], b)
+                break
+        else:
+            ivs.append([a, b])
+    # 2) EMA tables: for each uid, an EMA-smoothed box timeline at 0.5x fps
+    #    resolution; pass 2 reads it via linear interp on sampled boxes.
+    ema_tables: dict[int, list[tuple[int, Box]]] = _ema_tables(segments, fps)
+
+    # 3) person masks (mask-gated blur): blur only the person's own silhouette
+    #    inside the box so a neighboring man stays clean (user round 3).
+    masks_on = getattr(args, "person_masks", True)
+    if masks_on:
+        try:
+            _seg_model((H, W))
+        except Exception as e:
+            print(f"person masks unavailable ({type(e).__name__}: {e}) "
+                  f"-> rectangle blur fallback")
+            masks_on = False
+
+    running: list[list] = []   # [seg, iv, feathered_mask_or_None, mgen]
     enc = encoder_args(ffmpeg(), args.encoder, args.crf, args.preset)
+    # exact rational rate (24000/1001, not 23.976024) + source colour tags
+    rate = getattr(args, "fps_rational", None) or f"{fps:.6f}"
+    # Convert BGR back to standard 4:2:0 YUV EXPLICITLY. Without this,
+    # hevc_qsv accepted the RGB frames as-is and wrote 4:4:4 RGB-in-HEVC
+    # (pix_fmt yuv444p, matrix gbr) that TVs/phones cannot play. OpenCV's
+    # decoder converts with BT.601 coefficients (measured: exact match), so
+    # BT.601 here restores the source's original YUV values; the source's
+    # own colour tags (e.g. bt709) are then correct for the output.
+    yuv = "nv12" if "hevc_qsv" in enc else "yuv420p"
+    vf = f"scale=out_color_matrix=bt601:out_range=tv,format={yuv}"
+    tags = getattr(args, "color_args", None) or ["range=tv"]
+    vf += ",setparams=" + ":".join(tags)
     cmd = [str(ffmpeg()), "-y", "-v", "error",
            "-f", "rawvideo", "-pix_fmt", "bgr24",
-           "-s", f"{W}x{H}", "-r", f"{fps:.6f}", "-i", "-",
-           "-an", "-sn", "-dn", *enc, str(dst)]
+           "-s", f"{W}x{H}", "-r", rate, "-i", "-",
+           "-an", "-sn", "-dn", "-vf", vf, *enc, str(dst)]
     print("+ " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
     cap = cv2.VideoCapture(str(src))
     limit = int((args.max_seconds or 10 ** 9) * fps)
     n_blur = 0
+    n_masked = 0
     pbar = tqdm(total=min(total, limit) if total else None, unit="f", desc="blur")
     idx = 0
+    last_refresh = -10 ** 9
     while True:
         ok, frame = cap.read()
         if not ok or idx >= limit:
             break
-        for s in by_frame.get(idx, ()):
-            running.append(s)
-        running = [s for s in running if s.end >= idx]
-        for s in running:
-            t = 0.0 if s.end == s.start else (idx - s.start) / (s.end - s.start)
-            t = min(1.0, max(0.0, t))
-            box = tuple(np.interp(t, [0, 1], [s.box0[i], s.box1[i]]) for i in range(4))
+        due = by_frame.get(idx, ())
+        if due:
+            entries = []
+            for s in due:
+                # pick this uid's extended interval containing s.start
+                iv = None
+                for a, b in uid_ivs.get(s.uid, ()):
+                    if a <= s.start <= b:
+                        iv = (a, b)
+                        break
+                if iv is None:
+                    iv = hold_iv(s)
+                entries.append([s, iv])
+            # ONE shared seg pass for every segment born this frame (their
+            # boxes share a refresh cadence below, so they also share masks)
+            born: list[tuple] = []
+            if masks_on and due:
+                boxes = []
+                for s, _iv in entries:
+                    tbl = ema_tables.get(s.uid)
+                    b = _interp_ema(tbl, idx) if tbl else _interp_box(s, idx)
+                    boxes.append(pad_box(b, args.pad, W, H))
+                assigned, forbidden = _person_masks(frame, boxes,
+                                                    pad=args.pad)
+                faces = _yunet_faces_cached(frame)
+                unowned = []
+                for f in faces:
+                    fcx, fcy = (f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0
+                    in_core = False
+                    for b in boxes:
+                        # core of the UNPADDED box (padded ring excluded)
+                        ux = b[2] / (1 + 2 * args.pad)
+                        uy = b[3] / (1 + 2 * args.pad)
+                        bx = b[0] + (b[2] - ux) / 2.0
+                        by = b[1] + (b[3] - uy) / 2.0
+                        mx, my = ux * 0.20, uy * 0.20
+                        if bx + mx <= fcx <= bx + ux - mx and \
+                                by + my <= fcy <= by + uy - my:
+                            in_core = True
+                            break
+                    if not in_core:
+                        unowned.append(f)
+                for k in range(len(entries)):
+                    born.append(
+                        _clip_forbidden(_feather_mask(assigned.get(k)),
+                                        forbidden) if assigned.get(k) is not None
+                        else _box_mask(boxes[k], forbidden, W, H,
+                                       face_rects=unowned))
+            for k, (s, iv) in enumerate(entries):
+                running.append([s, iv, born[k] if born else None, idx,
+                                (boxes[k][0] + boxes[k][2] / 2.0,
+                                 boxes[k][1] + boxes[k][3] / 2.0)
+                                if born else None])
+        # drop expired
+        running = [r for r in running if idx <= r[1][1]]
+        if running and masks_on and idx - last_refresh >= MASK_EVERY:
+            # ONE batched seg call refreshes ALL active segments' masks;
+            # unassigned seg detections become forbidden rects (men) that
+            # every mask and box fallback stays out of.
+            boxes = []
+            for r in running:
+                s = r[0]
+                tbl = ema_tables.get(s.uid)
+                b = _interp_ema(tbl, idx) if tbl else _interp_box(s, idx)
+                boxes.append(pad_box(b, args.pad, W, H))
+            assigned, forbidden = _person_masks(frame, boxes, pad=args.pad)
+            faces = _yunet_faces_cached(frame)
+            unowned = []
+            for f in faces:
+                fcx, fcy = (f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0
+                in_core = False
+                for b in boxes:
+                    # core of the UNPADDED box (padded ring excluded)
+                    ux = b[2] / (1 + 2 * args.pad)
+                    uy = b[3] / (1 + 2 * args.pad)
+                    bx = b[0] + (b[2] - ux) / 2.0
+                    by = b[1] + (b[3] - uy) / 2.0
+                    mx, my = ux * 0.20, uy * 0.20
+                    if bx + mx <= fcx <= bx + ux - mx and \
+                            by + my <= fcy <= by + uy - my:
+                        in_core = True
+                        break
+                if not in_core:
+                    unowned.append(f)
+            for i, r in enumerate(running):
+                r[2] = _clip_forbidden(_feather_mask(assigned.get(i)),
+                                       forbidden) if assigned.get(i) is not None \
+                    else _box_mask(boxes[i], forbidden, W, H,
+                                   face_rects=unowned)
+                # store the generation box CENTER for motion compensation:
+                # between refreshes the mask travels with the person (box
+                # center), never staying behind on a neighbor (dancers move
+                # ~15 px/frame; a 6-frame-stale mask sat ~90 px off — on a
+                # man's face — exactly the 'square blurs the man next to
+                # her' complaint)
+                r[4] = (boxes[i][0] + boxes[i][2] / 2.0,
+                        boxes[i][1] + boxes[i][3] / 2.0)
+            last_refresh = idx
+        for r in running:
+            s, iv = r[0], r[1]
+            a0, a1 = iv
+            # ramp factor: fade over `ramp` frames at both ends of interval
+            if idx < a0 + ramp:
+                alpha = (idx - a0 + 1) / ramp
+            elif idx > a1 - ramp:
+                alpha = (a1 - idx + 1) / ramp
+            else:
+                alpha = 1.0
+            alpha = float(min(1.0, max(0.0, alpha)))
+            # box: EMA-smoothed timeline for this uid (stable, less flicker)
+            tbl = ema_tables.get(s.uid)
+            box = _interp_ema(tbl, idx) if tbl else _interp_box(s, idx)
             box = pad_box(box, args.pad, W, H)
-            blur_region(frame, box, args.blur_strength, args.blur_mode)
+            # motion-compensate the mask to the CURRENT box center
+            use_mask = r[2]
+            if use_mask is not None and len(r) > 4 and r[4] is not None:
+                mx0, my0, mf = use_mask
+                cur_cx = box[0] + box[2] / 2.0
+                cur_cy = box[1] + box[3] / 2.0
+                dx = int(round(cur_cx - r[4][0]))
+                dy = int(round(cur_cy - r[4][1]))
+                if dx or dy:
+                    use_mask = (mx0 + dx, my0 + dy, mf)
+            blur_region(frame, box, args.blur_strength, args.blur_mode,
+                        alpha, mask=use_mask)
+            if r[2] is not None:
+                n_masked += 1
             n_blur += 1
         proc.stdin.write(frame.tobytes())
         idx += 1
@@ -690,10 +1735,182 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
     ret = proc.wait()
     if ret != 0:
         raise RuntimeError(f"ffmpeg encoder exited {ret}")
+    if masks_on:
+        print(f"mask-gated person blurs: {n_masked}/{n_blur} "
+              f"(rest rectangle fallback)")
     return n_blur
 
 
+def _by_uid(segments: list[Segment]) -> dict[int, list[Segment]]:
+    out: dict[int, list[Segment]] = {}
+    for s in segments:
+        out.setdefault(s.uid, []).append(s)
+    return out
+
+
+def _ema_tables(segments: list[Segment], fps: float,
+                sample_step: float = 0.04) -> dict[int, list[tuple[int, Box]]]:
+    """Per-uid EMA-smoothed box timeline: sample every `sample_step` s across
+    the uid's full span, EMA the boxes, store (frame_idx, box) points."""
+    tables: dict[int, list[tuple[int, Box]]] = {}
+    for uid, segs in _by_uid(segments).items():
+        segs = sorted(segs, key=lambda s: s.start)
+        start = segs[0].start
+        end = max(s.end for s in segs)
+        step = max(1, int(round(sample_step * fps)))
+        pts: list[tuple[int, Box]] = []
+        ema: Box | None = None
+        a_f = BLUR_EMA_ALPHA
+        for f in range(start, end + 1, step):
+            # box at f: raw interp inside the owning segment
+            box = None
+            for s in segs:
+                if s.start <= f <= s.end + step:
+                    box = _interp_box(s, min(f, s.end))
+                    break
+            if box is None:
+                box = pts[-1][1] if pts else segs[0].box0
+            if ema is None:
+                ema = box
+            else:
+                ema = tuple(a_f * box[i] + (1.0 - a_f) * ema[i]
+                            for i in range(4))
+            pts.append((f, tuple(float(v) for v in ema)))
+        if pts:
+            tables[uid] = pts
+    return tables
+
+
+def _interp_ema(tbl: list[tuple[int, Box]] | None, idx: int) -> Box | None:
+    if not tbl:
+        return None
+    if idx <= tbl[0][0]:
+        return tbl[0][1]
+    if idx >= tbl[-1][0]:
+        return tbl[-1][1]
+    lo, hi = 0, len(tbl) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if tbl[mid][0] < idx:
+            lo = mid + 1
+        else:
+            hi = mid
+    f1, b1 = tbl[lo]
+    f0, b0 = tbl[lo - 1]
+    t = 0.0 if f1 == f0 else (idx - f0) / (f1 - f0)
+    return tuple(float(np.interp(t, [0, 1], [b0[i], b1[i]])) for i in range(4))
+
+
+def _interp_box(s: Segment, idx: int) -> Box:
+    if s.end <= s.start:
+        return s.box0
+    t = (idx - s.start) / (s.end - s.start)
+    t = min(1.0, max(0.0, t))
+    return tuple(float(np.interp(t, [0, 1], [s.box0[i], s.box1[i]]))
+                 for i in range(4))
+
+
 # --------------------------------------------------------------------------- main
+
+def _detect_fingerprint(src: Path, args) -> dict:
+    """Everything the detect pass output depends on (checkpoint validity)."""
+    st = src.stat()
+    keys = ("schedule", "style", "conf", "imgsz", "yolo_weights",
+            "gender_threshold", "gender_mode", "detect_every", "max_seconds",
+            "anime_body_width_scale", "anime_body_height_scale")
+    return {"src": str(src.resolve()), "size": st.st_size,
+            "mtime": int(st.st_mtime),
+            **{k: getattr(args, k, None) for k in keys}}
+
+
+def _seg_to_json(s: Segment) -> dict:
+    return {"uid": s.uid, "start": s.start, "end": s.end,
+            "box0": list(s.box0), "box1": list(s.box1), "conf": s.conf,
+            "scene": s.scene}
+
+
+def _seg_from_json(d: dict) -> Segment:
+    return Segment(int(d["uid"]), int(d["start"]), int(d["end"]),
+                   tuple(d["box0"]), tuple(d["box1"]), float(d["conf"]),
+                   scene=int(d.get("scene", -1)))
+
+
+def _save_detect_checkpoint(path: Path, fp: dict, segments, candidates) -> None:
+    """Detect is the slowest stage (hours on a film): persist its output so
+    a crash in cleanup/recall/blur can resume with --reuse-detect."""
+    try:
+        doc = {"fingerprint": fp,
+               "segments": [_seg_to_json(s) for s in segments],
+               "candidates": [_seg_to_json(s) for s in candidates]}
+        tmp = path.with_suffix(".part")
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        os.replace(tmp, path)
+        print(f"Detect checkpoint: {path}")
+    except Exception as e:
+        print(f"detect checkpoint not saved ({type(e).__name__}: {e})")
+
+
+def _load_detect_checkpoint(path: Path, fp: dict):
+    if not path.is_file():
+        print("--reuse-detect: no checkpoint yet, running detection")
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if doc.get("fingerprint") != fp:
+        print("--reuse-detect: checkpoint is for a different input/settings "
+              "-> running detection")
+        return None
+    import sparse_detect
+    sparse_detect._LAST_BEHIND_CANDIDATES = [
+        _seg_from_json(d) for d in doc.get("candidates", [])]
+    segs = [_seg_from_json(d) for d in doc.get("segments", [])]
+    print(f"--reuse-detect: loaded {len(segs)} segments from {path.name} "
+          f"(detection skipped)")
+    return segs
+
+
+def _source_checks(v: dict, fps: float) -> list[str]:
+    """Warn about sources this pipeline cannot reproduce faithfully and
+    return encoder colour-tag args matching the source.
+
+    * HDR (PQ / HLG) or >8-bit video: frames pass through 8-bit BGR with no
+      tone mapping -> washed-out SDR output.
+    * Variable frame rate: frames are re-timed at a constant rate -> audio
+      drift. Convert to CFR first (ffmpeg -vsync cfr / -fps_mode cfr).
+    """
+    pix = str(v.get("pix_fmt", ""))
+    trc = str(v.get("color_transfer", ""))
+    if trc in ("smpte2084", "arib-std-b67") or any(
+            t in pix for t in ("10le", "10be", "12le", "12be", "p010")):
+        print("!" * 70)
+        print(f"WARNING: HDR / high-bit-depth source (pix_fmt={pix}, "
+              f"transfer={trc or '?'}). Output is 8-bit SDR WITHOUT tone "
+              f"mapping - colours will look wrong. Tone-map to SDR first.")
+        print("!" * 70)
+    avg = parse_fps(v.get("avg_frame_rate", "0/1") or "0/1")
+    if avg > 0 and abs(avg - fps) / fps > 0.005:
+        print("!" * 70)
+        print(f"WARNING: variable frame rate (r_frame_rate {fps:.3f} vs "
+              f"average {avg:.3f}). Frames are re-timed at a constant rate, "
+              f"so audio can drift. Convert to constant frame rate first.")
+        print("!" * 70)
+    # source colour tags -> `setparams` options, applied AFTER the RGB->YUV
+    # conversion so they label the output without changing how it is
+    # converted (ffmpeg's encoder-level -colorspace flags leak into format
+    # negotiation and re-convert with the wrong matrix: measured -2.8 luma)
+    out: list[str] = []
+    if trc not in ("smpte2084", "arib-std-b67"):
+        for key, opt in (("color_space", "colorspace"),
+                         ("color_primaries", "color_primaries"),
+                         ("color_transfer", "color_trc")):
+            val = v.get(key)
+            if val and val not in ("unknown", "reserved", "gbr"):
+                out.append(f"{opt}={val}")
+    out.append("range=tv")
+    return out
+
 
 def parse_fps(r: str) -> float:
     try:
@@ -704,16 +1921,29 @@ def parse_fps(r: str) -> float:
 
 
 def main() -> int:
+    from common import utf8_console
+    utf8_console()
     ap = argparse.ArgumentParser(description="Halal Cut video blur stage")
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--audit-json", default=None,
                     help="path for the per-track audit JSON (default <output>.audit.json)")
     ap.add_argument("--detect-every", type=int, default=1)
+    ap.add_argument("--schedule", choices=["sparse", "dense"], default="sparse",
+                    help="sparse = scene-cut + 2s empty skip + box reuse (default); "
+                         "dense = legacy every-Nth-frame (slow)")
     ap.add_argument("--conf", type=float, default=0.35)
-    ap.add_argument("--blur-strength", type=int, default=41)
+    ap.add_argument("--blur-strength", type=int, default=DEFAULT_BLUR_STRENGTH,
+                    help="gauss kernel size (odd) / pixel block divisor base; "
+                         f"default {DEFAULT_BLUR_STRENGTH} (strong)")
     ap.add_argument("--blur-mode", choices=["gauss", "pixel"], default="gauss")
-    ap.add_argument("--pad", type=float, default=0.10)
+    ap.add_argument("--pad", type=float, default=None,
+                    help="blur box padding fraction (default 0.06, was 0.10)")
+    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="auto",
+                    help="auto = blur ALL non-principal people in crowd "
+                         "windows (>= %d simultaneous blur tracks); on/off "
+                         "force it. Wholesale coverage kills flicker of "
+                         "briefly-detected background women." % FOCUS_MIN_UIDS)
     ap.add_argument("--gender-mode", choices=["auto", "all", "none"], default="auto",
                     help="auto = women-only voting policy (default); all/none = debug")
     ap.add_argument("--gender-threshold", type=float, default=0.80,
@@ -725,6 +1955,10 @@ def main() -> int:
                     help="anime: blur box width = face width * this")
     ap.add_argument("--anime-body-height-scale", type=float, default=3.4,
                     help="anime: blur box height = face height * this (extends down)")
+    ap.add_argument("--anime-body-fusion", action="store_true",
+                    help="anime: fuse face gender with body signals (long-hair "
+                         "heuristic + danbooru tagger when available); recovers "
+                         "tiny/androgynous faces, man-veto preserved")
     ap.add_argument("--max-seconds", type=float, default=None)
     ap.add_argument("--yolo-weights", default="yolo11n.pt")
     ap.add_argument("--imgsz", type=int, default=480)
@@ -732,7 +1966,39 @@ def main() -> int:
                     help="auto = hevc_qsv if available; x265 = force libx265")
     ap.add_argument("--crf", type=int, default=26, help="encoder quality (x265 CRF / qsv global_quality)")
     ap.add_argument("--preset", default="veryfast", help="libx265 preset when x265 is used")
+    ap.add_argument("--cleanup", dest="cleanup", action="store_true", default=True,
+                    help="after detect, reconfirm Woman on each blur crop (default)")
+    ap.add_argument("--no-cleanup", dest="cleanup", action="store_false",
+                    help="skip post-detect cleanup pass")
+    ap.add_argument("--behind-recall", dest="behind_recall",
+                    action="store_true", default=False,
+                    help="[RETIRED] blur large FG person seen from behind. "
+                         "OFF by default since user round 3: 'no need to blur "
+                         "the back of the head of women' (this pass caused "
+                         "~100 of the 483 blurs, mostly overblur)")
+    ap.add_argument("--no-behind-recall", dest="behind_recall",
+                    action="store_false", help="(no-op: behind-recall is off by default)")
+    ap.add_argument("--front-recall", dest="front_recall",
+                    action="store_true", default=True,
+                    help="blur FRONT-facing women whose faces the face "
+                         "detector missed (default on; back-of-head persons "
+                         "are skipped — user round 3: 'blur ALL women in "
+                         "the FRONT of the scene')")
+    ap.add_argument("--no-front-recall", dest="front_recall",
+                    action="store_false", help="disable front-woman recall")
+    ap.add_argument("--person-masks", dest="person_masks",
+                    action="store_true", default=True,
+                    help="mask-gated blur: blur only the person's silhouette "
+                         "so adjacent men stay clean (default on; YOLO-seg)")
+    ap.add_argument("--no-person-masks", dest="person_masks",
+                    action="store_false",
+                    help="plain rectangle blur (old behavior)")
+    ap.add_argument("--reuse-detect", action="store_true",
+                    help="resume: reuse the detect-pass checkpoint "
+                         "(<audit>.detect.json) when input+settings match")
     args = ap.parse_args()
+    if args.pad is None:
+        args.pad = 0.06   # was 0.10; user round 3: tighten blur boxes
 
     src, dst = Path(args.input), Path(args.output)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -745,6 +2011,14 @@ def main() -> int:
     dur = float(info.get("format", {}).get("duration", 0) or 0)
     total = int(dur * fps) if dur else 0
     print(f"Input: {W}x{H} @ {fps:.3f} fps ({dur:.0f}s)")
+    args.fps_rational = v.get("r_frame_rate") or f"{fps:.6f}"
+    args.color_args = _source_checks(v, fps)
+    import ov_accel
+    print(f"Model acceleration: {ov_accel.describe()}")
+
+    # offline scene-boundary authority (scene_cuts.py): hard cuts + soft
+    # dissolves from ffmpeg scene scores; every stage clamps to this list
+    bounds = scene_bounds(src, fps, total)
 
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
@@ -753,18 +2027,156 @@ def main() -> int:
     print("Pass 1/2: person detection + gender voting")
     import time
     t0 = time.time()
-    segments = detect_pass(cap, total, fps, args, audit_out)
+    import sparse_detect
+    ckpt = audit_out.with_suffix(".detect.json")
+    fingerprint = _detect_fingerprint(src, args)
+    segments = None
+    if args.reuse_detect:
+        segments = _load_detect_checkpoint(ckpt, fingerprint)
+    if segments is None:
+        if args.schedule == "sparse":
+            sparse_detect.set_scene_bounds(bounds)
+            segments = sparse_detect.detect_pass_sparse(cap, total, fps, args, audit_out)
+        else:
+            print("DENSE schedule (legacy, slow) — prefer --schedule sparse")
+            segments = detect_pass(cap, total, fps, args, audit_out)
+        _save_detect_checkpoint(ckpt, fingerprint, segments,
+                                sparse_detect.get_behind_candidates())
     t1 = time.time()
     cap.release()
+    all_segments = list(segments)   # pre-cleanup (front-recall needs boxes)
     print(f"Decided blur segments: {len(segments)} (detect pass: {t1 - t0:.0f}s)")
+
+    if args.cleanup and segments and args.gender_mode == "auto":
+        print("Pass 1b: cleanup reconfirm (drop uncertain / Man / junk boxes)")
+        import json as _json
+        from cleanup_blur import cleanup_segments
+        tracks = None
+        if audit_out.is_file():
+            try:
+                doc = _json.loads(audit_out.read_text(encoding="utf-8"))
+                tracks = doc.get("tracks")
+            except Exception:
+                doc = None
+                tracks = None
+        else:
+            doc = None
+        t_c0 = time.time()
+        segments, cstats = cleanup_segments(
+            src, segments,
+            gender_threshold=args.gender_threshold,
+            style=args.style,
+            audit_tracks=tracks,
+        )
+        t_c1 = time.time()
+        print(f"Cleanup kept {cstats.get('kept_segments', 0)} segments "
+              f"in {t_c1 - t_c0:.0f}s")
+        cleanup_decisions = cstats.get("decisions", {})
+        if doc is not None:
+            doc["cleanup"] = {k: v for k, v in cstats.items() if k != "decisions"}
+            doc["cleanup"]["decisions_sample"] = dict(
+                list(cleanup_decisions.items())[:120])
+            audit_out.write_text(_json.dumps(doc, indent=2), encoding="utf-8")
+    else:
+        cleanup_decisions = {}
+
+    if args.behind_recall and args.gender_mode == "auto":
+        # RETIRED default (user round 3: back-of-head women should NOT be
+        # blurred). Only reachable with explicit --behind-recall.
+        print("Pass 1c: behind/appearance recall (explicit opt-in)")
+        from behind_recall import behind_recall_segments, patch_audit
+        from sparse_detect import get_behind_candidates
+        candidates = get_behind_candidates()
+        print(f"  behind-candidates recorded by detect: {len(candidates)}")
+        t_b0 = time.time()
+        segments, _nu, bstats = behind_recall_segments(
+            src, segments, candidates, W, H, fps, 10_000_000)
+        patch_audit(audit_out, bstats)
+        print(f"Behind recall: {bstats['groups']} groups -> "
+              f"{bstats['female']} blurred, {bstats['male']} male-skip, "
+              f"{bstats['uncertain']} ambiguous-skip "
+              f"({time.time() - t_b0:.0f}s)")
+
+    if args.front_recall and args.gender_mode == "auto" and not args.behind_recall:
+        print("Pass 1c: front-woman recall (front-facing, face missed; "
+              "back-of-head skipped per user round 3)")
+        from front_recall import front_recall_segments, patch_audit
+        from sparse_detect import get_behind_candidates
+        candidates = get_behind_candidates()
+        print(f"  FG no-confirm candidates recorded by detect: {len(candidates)}")
+        t_f0 = time.time()
+        segments, _nu, fstats = front_recall_segments(
+            src, segments, candidates, W, H, fps, 10_000_000, bounds=bounds)
+        patch_audit(audit_out, fstats)
+        print(f"Front recall: {fstats['groups']} groups -> "
+              f"{fstats['female_front']} front-woman blurred, "
+              f"{fstats['male']} male-skip, {fstats['behind_skipped']} "
+              f"back-of-head-skip, {fstats['uncertain']} ambiguous-skip "
+              f"({time.time() - t_f0:.0f}s)")
+
+        # salvage: cleanup-dropped segments get a deepface second opinion
+        # (single-frame rechecks were killing real Woman tracks -> frames
+        # 100/150 flipped between runs)
+        # A track cleanup dropped because it SAW A MAN is never salvaged:
+        # salvage only rescues uncertain/no-face rechecks, it must not
+        # overrule a Man verdict (men are never blurred).
+        man_dropped = {int(k) for k, v in cleanup_decisions.items()
+                       if "(Man" in str(v)}
+        kept_now = {x.uid for x in segments}
+        dropped = [s for s in all_segments
+                   if s.uid not in kept_now
+                   and s.uid not in man_dropped
+                   and s.uid < 10_000_000]
+        if man_dropped:
+            print(f"Salvage: {len(man_dropped)} Man-dropped track(s) "
+                  f"excluded from second opinion")
+        if dropped:
+            from front_recall import salvage_dropped
+            t_s0 = time.time()
+            salv, _nu2, sres = salvage_dropped(
+                src, dropped, W, H, fps, _nu, bounds=bounds,
+                already_added=segments)
+            if salv:
+                have = {x.uid for x in segments}
+                segments = segments + [s for s in salv
+                                       if s.uid not in have]
+            fstats["salvage"] = {
+                "dropped_reviewed": len(dropped),
+                "salvaged": len(salv),
+                "results": sres,
+            }
+            patch_audit(audit_out, fstats)
+            print(f"Salvage: {len(dropped)} cleanup-dropped reviewed -> "
+                  f"{len(salv)} restored ({time.time() - t_s0:.0f}s)")
 
     if segments or args.gender_mode != "none":
         print("Pass 2/2: blur + encode")
-        n = blur_pass(src, dst, segments, args, W, H, fps, total)
+        if args.focus_mode != "off" and segments:
+            from video_blur import build_focus_additions
+            fsegs, frep = build_focus_additions(segments, fps, bounds=bounds)
+            if fsegs:
+                print(f"Focus mode ({args.focus_mode}): {len(frep)} crowd "
+                      f"window(s), wholesale-covering {len(fsegs)} extra "
+                      f"track-segment(s); principals kept per window.")
+                segments = segments + fsegs
+                if audit_out.is_file():
+                    try:
+                        doc = json.loads(audit_out.read_text(encoding="utf-8"))
+                        doc["focus_mode"] = {"mode": args.focus_mode,
+                                             "windows": frep}
+                        audit_out.write_text(
+                            json.dumps(doc, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+            else:
+                print("Focus mode: no crowd windows met the threshold "
+                      f"(>= {FOCUS_MIN_UIDS} simultaneous blur tracks) - "
+                      "no wholesale coverage added.")
+        n = blur_pass(src, dst, segments, args, W, H, fps, total, bounds=bounds)
         print(f"Person-frame blurs applied: {n}")
     else:
         print("No blur segments -> straight re-encode")
-        blur_pass(src, dst, [], args, W, H, fps, total)
+        blur_pass(src, dst, [], args, W, H, fps, total, bounds=bounds)
     print(f"Wrote {dst}")
     return 0
 
