@@ -58,6 +58,103 @@ per-face gender classify dropped from ~23 s to **0.08 s** (plus a one-time
   `C:\pm\vc\Scripts\python validate_accel.py --input clip.mp4` — it
   exits 1 on any gender label disagreement.
 
+## Gender: deepface + CLIP head fusion (live action)
+
+deepface's VGG gender model is weak on dark, grainy film: on Godfather it
+called many clearly visible women "Man" at P >= 0.93 (the bride at 2:05 was
+67-71% Man) and two males "Woman" at 0.84-0.87. Every owned face is now
+also scored by OpenCLIP on a head crop (face + hair margin), and a face is
+
+- **Woman** if CLIP >= 0.95 (and deepface not ultra-sure Man, P(W) >= 0.02),
+  or deepface P(W) >= threshold AND CLIP >= 0.80
+- **Man** if CLIP <= 0.05, or deepface P(Man) >= 0.85 with CLIP < 0.5
+- otherwise uncertain; two crop views that disagree -> uncertain
+
+Measured on 166 faces from two Godfather segments (one never used for
+tuning): every woman's head-crop CLIP score >= 0.97 except one (0.81);
+the highest-scoring man/boy was 0.91. `HALAL_GENDER_FUSION=0` restores the
+deepface-only rules. Front recall additionally trusts a face-level Woman
+over CLIP's "back of head" guess (the bride looking down was scored as
+"behind").
+
+Blur masks: unverified neighbours are cut out of a woman's blur by their
+**silhouette** (dilated 10 px), not their whole bounding rectangle (which
+left half of a woman unblurred whenever a neighbour's box overlapped her).
+
+## Men-protection layers (live action, in order)
+
+1. **Detect**: a woman locks only on a fused Woman face; locked tracks are
+   re-checked (Man >= 0.85 ends the lock).
+2. **Cleanup**: 5 samples across each track; kept if Woman samples >= Man
+   samples (men are removed at the right moments by 4).
+3. **Recall / salvage**: all samples checked; any Man face or a strongly
+   male body (CLIP p_female <= 0.12) keeps a candidate dropped.
+4. **Man guard** (`man_guard.py`): every final blur segment, including its
+   hold, is sampled every 0.5 s; wherever a Man face or a strongly male
+   body is seen in the box, the blur is cut out around that moment.
+5. **Target check** (blur pass, every mask refresh ~0.25 s): the person
+   whose *pixels* are about to be blurred is checked: any face lying on
+   the blur shape that is a Man, or the shape's own pixels (neighbours
+   greyed out) reading strongly male -> that blur is skipped. This catches
+   a man standing in front of / beside the woman inside her box.
+6. **Focus mode is off by default**: it froze boxes for ~3 s and blurred a
+   man who walked into one (Godfather 101 s). `--focus-mode on` warns.
+
+Known trade-off: a woman in very dark clothing whose face is not readable
+at that moment can read as "male body" and lose her blur briefly (77 s);
+by policy a missed woman is the accepted risk, a blurred man is not.
+
+Held-out check (thresholds were tuned on the 3-min wedding clip only; these
+were never used for tuning): 4 x 60 s clips from 0:45 / 1:25 / 2:05 / 2:40
+of the film + a second 3-min segment. Men-only scenes: nothing blurred.
+Church girls (2:40) and the maid (test segment) blurred part of the time,
+men next to them clear. One residual violation: a small distant man in a
+white sweater walking away (test segment 14.6 s) got a light blur from the
+faceless front-recall path (whole-body CLIP appearance) - the weakest
+evidence in the pipeline; `--no-front-recall` removes that path entirely.
+
+Blur strength scales with the person's size (<= ~20 cells across the
+region), so close-ups are as unreadable as distant people. Every run
+writes `blur_segments` (each final blur with its source), `man_guard`
+and the target-check count into the audit JSON;
+`blur_review_sheet.py` turns `blur_segments` into a review image.
+
+## Audio between dialogue: muted (karaoke mode)
+
+`--music-gaps mute` (default): whenever nobody is speaking the output is
+**silent** (no residual music); during speech it is the vocals stem with
+the instrumental ducked to 12%. The Silero speech mask is widened 0.3 s on
+both sides so word onsets/tails are never clipped. `--music-gaps keep`
+restores the old reduced-music-between-dialogue behaviour. (DF3 mode
+already removes music everywhere.)
+
+## CPU + Iris Xe at the same time
+
+- Audio (CPU: demucs/VAD/DF3) runs **concurrently** with the video stage.
+- Detection runs as parallel worker processes over scene-aligned chunks
+  (`--workers auto` = Iris Xe worker + CPU worker on Intel machines;
+  `gpu,cpu`, `gpu,gpu`, `1` also accepted). Chunks start/end on scene
+  cuts, where tracking resets anyway, so results match a single pass.
+- Blur compositing runs on a CPU thread pool while the main thread
+  refreshes person masks on the GPU (`HALAL_BLUR_THREADS`).
+
+## Platforms / hardware
+
+| machine | models (YOLO, seg, CLIP) | gender model | video encode | status |
+|---|---|---|---|---|
+| Intel CPU + Iris Xe / Arc (this laptop) | OpenVINO GPU (+ CPU worker) | OpenVINO GPU | Quick Sync | **tested** |
+| NVIDIA GPU (any CPU) | PyTorch CUDA | OpenVINO CPU | NVENC | code path present, untested here |
+| AMD Ryzen CPU (no NVIDIA) | OpenVINO CPU | OpenVINO CPU | AMF if Radeon, else x265 | code path present, untested here |
+| AMD Radeon GPU | not used for models (no OpenVINO/CUDA) | OpenVINO CPU | AMF | encode only |
+| Mac, Apple Silicon | PyTorch MPS | OpenVINO CPU (arm64) | VideoToolbox | code path present, untested here |
+| anything else | PyTorch / TF CPU (`--accel off`) | TensorFlow CPU | libx265 | slow but works |
+
+Selection is automatic (`--accel auto`); `--accel cuda|mps|gpu|cpu|off`
+forces a path; `--encoder` forces an encoder. ffmpeg is found on PATH on
+macOS/Linux (`brew install ffmpeg` / distro package). Install CUDA-enabled
+PyTorch from pytorch.org on NVIDIA machines (requirements.txt pins the
+CPU wheel index). demucs uses CUDA automatically when present.
+
 ## Anime body fusion (new)
 
 Anime faces are tiny and androgynous, so gender now optionally fuses

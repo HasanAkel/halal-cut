@@ -85,6 +85,18 @@ def _write_wav_atomic(path: Path, data: np.ndarray, sr: int) -> None:
         tmp.unlink(missing_ok=True)
 
 
+
+def _demucs_device() -> str:
+    """demucs on an NVIDIA GPU when present (several x faster), else CPU.
+    (Apple MPS is left on CPU: demucs' MPS support is incomplete.)"""
+    try:
+        import torch
+        if os.environ.get("HALAL_ACCEL", "auto").lower() not in ("off", "cpu")                 and torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
 def _resampled_stem(stem: Path, sr: int) -> Path:
     """`stem` at sample rate `sr` (demucs writes 44.1 kHz): converted ONCE
     by ffmpeg (soxr) next to the stem and cached; streamed, never loaded
@@ -347,7 +359,7 @@ def clean_audio_karaoke(
             sys.executable, "-m", "demucs.separate",
             "-n", "htdemucs",
             "--two-stems", "vocals",
-            "--device", "cpu",
+            "--device", _demucs_device(),
             "-o", str(out_dir),
             str(wav48),
         ])
@@ -412,8 +424,16 @@ def clean_audio_karaoke(
         engine_desc = (f"karaoke flat (mix - {alpha:.2f}*instr + "
                        f"{vblend:.2f}*vocals; loudness-matched)")
     karaoke_wav = workdir / f"{wav48.stem}.karaoke48k.wav"
+    # HALAL_MUSIC_GAPS: mute (default) = silence whenever nobody speaks;
+    # keep = previous behaviour (reduced music between dialogue)
+    gaps = os.environ.get("HALAL_MUSIC_GAPS", "mute").strip().lower()
+    mode = "flat" if not vad_gated else ("mute" if gaps == "mute" else "vad")
+    if mode == "mute":
+        engine_desc = engine_desc.replace(
+            f"music: mix-{alpha:.2f}*instr+{vblend:.2f}*vocals",
+            "no speech: SILENT")
     m = speech_vad.rebuild_stream(wav48, instr, vocals, mask16, karaoke_wav,
-                                  mode="vad" if vad_gated else "flat")
+                                  mode=mode)
     print(f"  rebuild ({m.get('mode')}): {m}")
 
     if vad_gated:

@@ -129,6 +129,22 @@ def center(box: Box) -> tuple[float, float]:
     return (x + w / 2.0, y + h / 2.0)
 
 
+BLUR_MAX_CELLS = 20     # blurred region keeps <= ~20 cells across its short side
+
+
+def _blur_factor(strength: int, bw: int, bh: int) -> int:
+    """Downscale factor for the strong blur, SCALED TO THE PERSON: the
+    blurred region is reduced to <= BLUR_MAX_CELLS cells across its short
+    side whatever its size. A fixed /5 (strength 71) left eyes and mouth
+    readable on 1080p close-ups (Godfather 20 s, ~250 px face)."""
+    return max(2, strength // 12, int(min(bw, bh) / BLUR_MAX_CELLS))
+
+
+def _box_kernel(strength: int, bw: int, bh: int) -> int:
+    """Grain-matched box blur kernel, also scaled to the region size."""
+    return max(3, (strength // 2) | 1, (int(min(bw, bh) / 12)) | 1)
+
+
 def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str,
                 alpha: float = 1.0, mask: np.ndarray | None = None,
                 feather: int = 9) -> None:
@@ -166,12 +182,12 @@ def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str,
         # equivalent to a huge gaussian kernel (all detail destroyed) at a
         # fraction of the cost — kernel-71 double-pass on 1080p ROIs made the
         # blur pass ~10x slower than the encode itself.
-        s = max(2, strength // 12)                 # downscale factor
+        s = _blur_factor(strength, bw, bh)         # downscale factor
         small = cv2.resize(roi, (max(1, bw // s), max(1, bh // s)),
                            interpolation=cv2.INTER_AREA)
         small = cv2.GaussianBlur(small, (5, 5), 0)
         blurred = cv2.resize(small, (bw, bh), interpolation=cv2.INTER_LINEAR)
-        k2 = max(3, (strength // 2) | 1)
+        k2 = _box_kernel(strength, bw, bh)
         noisy = cv2.blur(roi, (k2, k2))            # grain-matched box blur
         blurred = cv2.max(blurred, noisy)          # hide banding at ROI edges
     if alpha >= 0.999:
@@ -200,12 +216,12 @@ def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str,
             return
         roi_big = frame[uy0:uy1, ux0:ux1]
         # rebuild the blur over the enlarged window (same recipe as above)
-        s = max(2, strength // 12)
+        s = _blur_factor(strength, bw, bh)
         small = cv2.resize(roi_big, (max(1, bw2 // s), max(1, bh2 // s)),
                            interpolation=cv2.INTER_AREA)
         small = cv2.GaussianBlur(small, (5, 5), 0)
         blurred_big = cv2.resize(small, (bw2, bh2), interpolation=cv2.INTER_LINEAR)
-        k2 = max(3, (strength // 2) | 1)
+        k2 = _box_kernel(strength, bw, bh)
         noisy_big = cv2.blur(roi_big, (k2, k2))
         blurred_big = cv2.max(blurred_big, noisy_big)
         w = np.zeros((bh2, bw2), np.float32)
@@ -237,6 +253,24 @@ def blur_region(frame: np.ndarray, box: Box, strength: int, mode: str,
 # ------------------------------------------------------------------ person masks
 
 MASK_EVERY = 6          # refresh seg masks every Nth frame (masks persist)
+FORBID_DILATE = 10      # px margin around unverified persons' silhouettes
+
+
+def _zero_forbidden(arr: np.ndarray, ax0: int, ay0: int, entry) -> None:
+    """Zero `arr` (a crop placed at ax0, ay0 in frame coords) inside one
+    forbidden entry: (x0, y0, x1, y1) rect or (x0, y0, x1, y1, bool mask)."""
+    fx0, fy0, fx1, fy1 = (int(v) for v in entry[:4])
+    ah, aw = arr.shape[:2]
+    gx0, gy0 = max(ax0, fx0), max(ay0, fy0)
+    gx1, gy1 = min(ax0 + aw, fx1), min(ay0 + ah, fy1)
+    if gx1 <= gx0 or gy1 <= gy0:
+        return
+    dst = arr[gy0 - ay0:gy1 - ay0, gx0 - ax0:gx1 - ax0]
+    if len(entry) > 4:
+        sub = entry[4][gy0 - fy0:gy1 - fy0, gx0 - fx0:gx1 - fx0]
+        dst[sub] = 0
+    else:
+        dst[...] = 0
 MASK_DOWNSCALE = 2      # compute masks at half res, upscale for compositing
 _SEG_MODEL: dict = {"model": None, "device": "cpu", "shape": None,
                     "imgsz": None}
@@ -259,12 +293,16 @@ def _seg_model(frame_shape: tuple | None = None):
         if not w.is_file():
             YOLO("yolo11n-seg.pt")   # triggers download to cwd/models
         use = shp or SEG_IMGSZ
-        model, dev = ov_accel.yolo("yolo11n-seg.pt",
-                                   use if ov_accel.ov_device() else SEG_IMGSZ,
-                                   task="segment")
+        if ov_accel.torch_device() is not None:      # NVIDIA CUDA / Apple MPS
+            model, dev = ov_accel.yolo_torch("yolo11n-seg.pt", "segment",
+                                             ov_accel.torch_device())
+        else:
+            model, dev = ov_accel.yolo("yolo11n-seg.pt",
+                                       use if ov_accel.ov_device() else SEG_IMGSZ,
+                                       task="segment")
         _SEG_MODEL.update(model=model, device=dev, shape=shp,
-                          imgsz=(list(use) if (dev != "cpu" and shp)
-                                 else SEG_IMGSZ))
+                          imgsz=(list(use) if (str(dev).startswith("intel")
+                                               and shp) else SEG_IMGSZ))
         print(f"Person segmenter: yolo11n-seg @ {use} on {dev}")
     return _SEG_MODEL["model"]
 
@@ -392,9 +430,32 @@ def _person_masks(frame: np.ndarray, boxes: list[Box],
             assigned[bi] = m
 
     # unassigned seg detections = unverified persons (men / background):
-    # every blur (shape mask or box fallback) must stay out of their rects
-    forbidden = [tuple(float(v) for v in seg_boxes[j])
-                 for j in range(n_seg) if j not in used]
+    # every blur (shape mask or box fallback) must stay out of their
+    # SILHOUETTE (dilated by FORBID_DILATE px for a safety margin). Cutting
+    # their whole bounding RECTANGLE (old behaviour) removed half of a woman
+    # whenever a neighbour's box overlapped her body (1:40 report).
+    forbidden = []
+    kern = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * FORBID_DILATE + 1, 2 * FORBID_DILATE + 1))
+    for j in range(n_seg):
+        if j in used:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in seg_boxes[j])
+        try:
+            mj = (mdata[j] > 0.5).astype(np.uint8)
+            if mj.shape[:2] != (H, W):
+                mj = cv2.resize(mj, (W, H), interpolation=cv2.INTER_NEAREST)
+            d = FORBID_DILATE
+            rx0, ry0 = max(0, int(x0) - d), max(0, int(y0) - d)
+            rx1, ry1 = min(W, int(x1) + d + 1), min(H, int(y1) + d + 1)
+            sub = cv2.dilate(mj[ry0:ry1, rx0:rx1], kern) > 0
+            if sub.any():
+                forbidden.append((float(rx0), float(ry0), float(rx1),
+                                  float(ry1), sub))
+                continue
+        except Exception:
+            pass
+        forbidden.append((x0, y0, x1, y1))   # no usable mask: whole rect
     return assigned, forbidden
 
 
@@ -423,17 +484,10 @@ def _clip_forbidden(mask: tuple, forbidden: list[tuple],
                     face_rects: list[tuple] | None = None) -> tuple:
     """Zero a feathered mask crop inside unverified-person rects and any
     unowned YuNet face rects (men)."""
+    mx0, my0, mf = mask
     for rects in (forbidden, face_rects or []):
-        if not rects:
-            continue
-        mx0, my0, mf = mask
-        mh, mw = mf.shape[:2]
-        mx1, my1 = mx0 + mw, my0 + mh
-        for (fx0, fy0, fx1, fy1) in rects:
-            gx0, gy0 = max(mx0, int(fx0)), max(my0, int(fy0))
-            gx1, gy1 = min(mx1, int(fx1)), min(my1, int(fy1))
-            if gx1 > gx0 and gy1 > gy0:
-                mf[gy0 - my0:gy1 - my0, gx0 - mx0:gx1 - mx0] = 0.0
+        for entry in rects or []:
+            _zero_forbidden(mf, mx0, my0, entry)
     return mask
 
 
@@ -528,14 +582,89 @@ def _box_mask(box: Box, forbidden: list[tuple], W: int, H: int,
         return None
     m = np.ones((y1 - y0, x1 - x0), np.uint8) * 255
     for rects in (forbidden, face_rects or []):
-        for (fx0, fy0, fx1, fy1) in rects:
-            gx0, gy0 = max(x0, int(fx0)), max(y0, int(fy0))
-            gx1, gy1 = min(x1, int(fx1)), min(y1, int(fy1))
-            if gx1 > gx0 and gy1 > gy0:
-                m[gy0 - y0:gy1 - y0, gx0 - x0:gx1 - x0] = 0
+        for entry in rects or []:
+            _zero_forbidden(m, x0, y0, entry)
     mf = cv2.GaussianBlur(m, (feather | 1, feather | 1), 0)
     return (x0, y0, mf.astype(np.float32) / 255.0)
 
+
+
+_TARGET_CLF: dict = {"clf": None}
+TARGET_BODY_MALE_P = 0.12   # same strong-male body cut as the man guard
+
+
+def _target_vetoes(frame: np.ndarray, masks: list,
+                   faces: list | None = None) -> list[bool]:
+    """For each blur shape (x0, y0, float mask) about to be drawn: True if
+    the person whose PIXELS form that shape is a man.
+
+    * faces whose centre lies ON the shape's pixels (YuNet, full frame) are
+      the shape's own faces: any of them classified Man (fused deepface +
+      CLIP, P >= 0.85) -> veto.
+    * CLIP whole-body check on the shape's OWN pixels (everything else
+      greyed out, so neighbours cannot leak in): p_female <= 0.12 -> veto,
+      even if a woman's face is also on it (merged silhouettes).
+    A bounding-rectangle crop is NOT used: it contained neighbours' faces
+    (false veto of a woman at 20 s, missed man at 130 s)."""
+    out = [False] * len(masks)
+    if faces is None:
+        faces = _yunet_faces_cached(frame)
+    H, W = frame.shape[:2]
+    face_jobs, body_jobs = [], []          # (mask index, crop)
+    for i, m in enumerate(masks):
+        if m is None:
+            continue
+        mx0, my0, mf = m
+        on = []
+        for (fx0, fy0, fx1, fy1) in faces:
+            cx, cy = int((fx0 + fx1) / 2) - mx0, int((fy0 + fy1) / 2) - my0
+            if 0 <= cy < mf.shape[0] and 0 <= cx < mf.shape[1] and                     mf[cy, cx] > 0.5:
+                on.append((fx0, fy0, fx1, fy1))
+        for (fx0, fy0, fx1, fy1) in on:
+            fw, fh = fx1 - fx0, fy1 - fy0
+            x0 = int(max(0, fx0 - 0.8 * fw)); x1 = int(min(W, fx1 + 0.8 * fw))
+            y0 = int(max(0, fy0 - 0.6 * fh)); y1 = int(min(H, fy1 + 1.6 * fh))
+            if x1 - x0 >= 32 and y1 - y0 >= 32:
+                face_jobs.append((i, frame[y0:y1, x0:x1]))
+        # body check ALWAYS runs on the shape's own pixels: a merged
+        # silhouette can carry a woman's face while being mostly a man's
+        # body (130.5 s: p_female 0.08 with the woman's face on it)
+        ys, xs = np.nonzero(mf > 0.5)
+        if len(ys) == 0:
+            continue
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        gy0, gx0 = max(0, my0 + y0), max(0, mx0 + x0)
+        gy1, gx1 = min(H, my0 + y1), min(W, mx0 + x1)
+        if gx1 - gx0 < 32 or gy1 - gy0 < 32:
+            continue
+        crop = frame[gy0:gy1, gx0:gx1].copy()
+        sub = mf[gy0 - my0:gy1 - my0, gx0 - mx0:gx1 - mx0] > 0.5
+        crop[~sub] = 128                    # grey out everyone else
+        body_jobs.append((i, crop))
+    if face_jobs:
+        try:
+            if _TARGET_CLF["clf"] is None:
+                _TARGET_CLF["clf"] = GenderClassifier(0.80)
+            res = _TARGET_CLF["clf"].classify_many([c for _i, c in face_jobs])
+            for (i, _c), (lab, p) in zip(face_jobs, res):
+                if lab == "Man" and p >= 0.85:
+                    out[i] = True
+        except Exception:
+            pass
+    if body_jobs:
+        try:
+            import appearance_gender as ag
+            crops = [c for _i, c in body_jobs]
+            embs = ag.encode_crops(crops, upper_body=False)
+            for (i, c), e in zip(body_jobs, embs):
+                pf = float(ag.verdict_from_emb(e, ag.hair_heuristics(c))[2]
+                           .get("p_female", 0.5))
+                if pf <= TARGET_BODY_MALE_P:
+                    out[i] = True
+        except Exception:
+            pass
+    return out
 
 
 def merge_intervals(ivs: list[tuple[int, int]], hold_frames: int = 0
@@ -648,24 +777,63 @@ def build_focus_additions(segments: list["Segment"], fps: float,
 
 # --------------------------------------------------------------------------- encoder
 
-def qsv_supported(ffmpeg_bin: Path) -> bool:
+_ENC_OK: dict = {}
+HW_ENCODERS = ("hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_videotoolbox")
+
+
+def encoder_works(ffmpeg_bin: Path, name: str) -> bool:
+    """True if ffmpeg can actually encode with `name` on THIS machine (the
+    encoder being compiled in is not enough: it needs the GPU + driver)."""
+    if name in _ENC_OK:
+        return _ENC_OK[name]
     try:
         p = subprocess.run(
             [str(ffmpeg_bin), "-v", "error", "-f", "lavfi", "-i",
              "testsrc2=duration=0.2:size=256x256:rate=10",
-             "-c:v", "hevc_qsv", "-f", "null", "-"],
-            capture_output=True, timeout=60,
-        )
-        return p.returncode == 0
+             "-pix_fmt", "nv12", "-c:v", name, "-f", "null", "-"],
+            capture_output=True, timeout=60)
+        ok = p.returncode == 0
     except Exception:
-        return False
+        ok = False
+    _ENC_OK[name] = ok
+    return ok
+
+
+def qsv_supported(ffmpeg_bin: Path) -> bool:
+    return encoder_works(ffmpeg_bin, "hevc_qsv")
 
 
 def encoder_args(ffmpeg_bin: Path, mode: str = "auto", crf: int = 26,
                  preset: str = "veryfast") -> list[str]:
-    if mode != "x265" and qsv_supported(ffmpeg_bin):
-        print(f"Encoder: hevc_qsv (Intel Quick Sync)")
-        return ["-c:v", "hevc_qsv", "-preset", "medium", "-global_quality", str(crf)]
+    """HEVC encoder for this machine. auto: the first WORKING hardware
+    encoder of NVIDIA NVENC / Intel Quick Sync / AMD AMF / Apple
+    VideoToolbox (Apple first on macOS), else libx265 on the CPU.
+    `crf` maps to each encoder's constant-quality knob."""
+    import platform
+    if mode != "x265":
+        order = list(HW_ENCODERS)
+        if platform.system() == "Darwin":
+            order = ["hevc_videotoolbox"] + order[:-1]
+        if mode in HW_ENCODERS:
+            order = [mode]
+        for name in order:
+            if not encoder_works(ffmpeg_bin, name):
+                continue
+            print(f"Encoder: {name} (hardware)")
+            if name == "hevc_nvenc":
+                return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
+                        "-cq", str(crf), "-b:v", "0"]
+            if name == "hevc_qsv":
+                return ["-c:v", "hevc_qsv", "-preset", "medium",
+                        "-global_quality", str(crf)]
+            if name == "hevc_amf":
+                return ["-c:v", "hevc_amf", "-quality", "quality",
+                        "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf)]
+            if name == "hevc_videotoolbox":
+                # q:v 1..100 (higher = better); crf 24 -> ~58
+                q = int(max(1, min(100, 106 - 2 * crf)))
+                return ["-c:v", "hevc_videotoolbox", "-q:v", str(q),
+                        "-tag:v", "hvc1"]
     print(f"Encoder: libx265 preset={preset} crf={crf} (CPU)")
     return ["-c:v", "libx265", "-preset", preset, "-crf", str(crf),
             "-x265-params", "log-level=error"]
@@ -697,13 +865,17 @@ class PersonDetector:
         self.device = "cpu"
         self._shape = None
         self._ov = ov_accel.ov_device()   # accelerator fixed at creation
+        self._torch = ov_accel.torch_device()
 
     def _ensure(self, frame: np.ndarray):
         H, W = frame.shape[:2]
         import ov_accel
         shp = ov_accel.rect_shape(self.imgsz, W, H)
         if self.model is None or shp != self._shape:
-            if self._ov is None:
+            if self._torch is not None:          # NVIDIA CUDA / Apple MPS
+                self.model, self.device = ov_accel.yolo_torch(
+                    self.weights, device=self._torch)
+            elif self._ov is None:
                 self.model, self.device = ov_accel.yolo_torch(self.weights)
             else:
                 self.model, self.device = ov_accel.yolo(self.weights, shp,
@@ -716,7 +888,8 @@ class PersonDetector:
         self._ensure(frame)
         res = self.model.predict(
             frame, classes=[0], conf=self.conf,
-            imgsz=list(self._shape) if self.device != "cpu" else self.imgsz,
+            imgsz=(list(self._shape) if str(self.device).startswith("intel")
+                   else self.imgsz),
             device=self.device, verbose=False,
         )
         out: list[tuple[Box, float]] = []
@@ -727,6 +900,17 @@ class PersonDetector:
 
 
 _GENDER_LOADED_MSG = {"done": False}
+
+# Gender fusion thresholds (deepface P(Woman) + CLIP head P(woman)); see
+# GenderClassifier._fused_view. Calibrated on Godfather (166 faces).
+FUSE_CLIP_WOMAN = 0.95   # CLIP alone may call Woman at/above this ...
+FUSE_DEEP_MIN_PW = 0.02  # ... unless deepface is ultra-sure Man (P(W) < 0.02)
+FUSE_CLIP_AGREE = 0.80   # deepface Woman >= threshold also needs CLIP >= this
+FUSE_CLIP_MAN = 0.05     # CLIP at/below this is a Man vote by itself
+
+
+def gender_fusion_on() -> bool:
+    return os.environ.get("HALAL_GENDER_FUSION", "1") not in ("0", "false", "False")
 
 
 class GenderClassifier:
@@ -808,10 +992,13 @@ class GenderClassifier:
                 best, best_area = r, fw * fh
         return best
 
-    def _face_input(self, view_bgr: np.ndarray) -> np.ndarray | None:
-        """YuNet + align on one view -> the OWNED face as the gender
-        network's 224x224 BGR 0..1 input (exactly deepface.analyze's
-        preprocessing), or None when no owned face is found."""
+    def _face_input(self, view_bgr: np.ndarray):
+        """YuNet + align on one view -> (gender-net input, head crop) for the
+        OWNED face, or None when no owned face is found.
+
+        gender-net input: 224x224 BGR 0..1, exactly deepface.analyze's
+        preprocessing. head crop: face box + 60% margin (hair) cut from the
+        full-resolution view, for the CLIP face check."""
         detection, preprocessing = self._deepface
         img = self._shrink_for_gender(view_bgr)
         try:
@@ -830,7 +1017,19 @@ class GenderClassifier:
         if face is None or face.shape[0] == 0 or face.shape[1] == 0:
             return None
         face = face[:, :, ::-1]  # rgb -> bgr (as deepface.analyze)
-        return preprocessing.resize_image(img=face, target_size=(224, 224))[0]
+        x224 = preprocessing.resize_image(img=face, target_size=(224, 224))[0]
+        fa = own["region"]
+        s = view_bgr.shape[0] / float(img.shape[0])
+        fx, fy, fw, fh = (float(fa["x"]) * s, float(fa["y"]) * s,
+                          float(fa["w"]) * s, float(fa["h"]) * s)
+        m = 0.6
+        hx0, hy0 = int(max(0, fx - m * fw)), int(max(0, fy - m * fh))
+        hx1 = int(min(view_bgr.shape[1], fx + fw * (1 + m)))
+        hy1 = int(min(view_bgr.shape[0], fy + fh * (1 + m)))
+        head = view_bgr[hy0:hy1, hx0:hx1]
+        if head.size == 0:
+            head = view_bgr
+        return x224, head
 
     def _views(self, crop_bgr: np.ndarray) -> list[np.ndarray]:
         H = crop_bgr.shape[0]
@@ -843,21 +1042,49 @@ class GenderClassifier:
                 views.append(u)
         return views or [crop_bgr]
 
+    def _fused_view(self, pw: float, c: float | None
+                    ) -> tuple[str | None, float]:
+        """One owned face: deepface P(Woman) `pw` + CLIP head P(woman) `c`.
+
+        Woman needs AGREEMENT-STYLE evidence:
+          * CLIP >= 0.95 and deepface not ultra-sure Man (P(W) >= 0.02), or
+          * deepface P(W) >= threshold and CLIP >= 0.80
+        Man: CLIP <= 0.05, or deepface P(Man) >= 0.85 with CLIP < 0.5.
+        Anything else is uncertain (fail-open)."""
+        pm = 1.0 - pw
+        if c is None:                       # CLIP unavailable: legacy rules
+            if pw >= self.threshold:
+                return "Woman", pw
+            if pm >= 0.85:
+                return "Man", pm
+            return None, pw
+        if c <= FUSE_CLIP_MAN or (pm >= 0.85 and c < 0.5):
+            return "Man", max(pm, 1.0 - c)
+        if (c >= FUSE_CLIP_WOMAN and pw >= FUSE_DEEP_MIN_PW) or \
+                (pw >= self.threshold and c >= FUSE_CLIP_AGREE):
+            return "Woman", max(pw, c)
+        return None, max(pw, c) if c < 0.5 else pw
+
     def classify_many(self, crops: list[np.ndarray]
                       ) -> list[tuple[str | None, float]]:
-        """Classify several person crops with ONE batched gender call.
+        """Classify several person crops with ONE batched gender call (+ one
+        batched CLIP head call when fusion is on).
 
-        Decision rules are identical to the historical per-crop path:
-          * a view with owned face and Woman >= threshold -> Woman
-          * Man counts only at P >= 0.85 (weak Man = uncertain, grain)
-          * Woman below threshold -> uncertain (None) with its P
-          * no owned face in any view -> uncertain (fail-open)
+        Fusion (default, HALAL_GENDER_FUSION=1): each view's owned face is
+        scored by deepface AND by CLIP on the head crop (_fused_view). A
+        crop is Woman only if some view is Woman and NO view is Man (any
+        disagreement -> uncertain); Man if some view is Man and none Woman.
+        deepface alone mislabelled women as Man at P >= 0.93 and a man/boy
+        as Woman at 0.84-0.87 on this film; CLIP on the head caught both.
+        HALAL_GENDER_FUSION=0: the historical deepface-only rules.
         """
         out: list[tuple[str | None, float]] = [(None, 0.0)] * len(crops)
         m = self._lazy()
         if m is None:
             return out
         faces: list[np.ndarray] = []
+        heads: list[np.ndarray] = []
+        face_head: list[int] = []            # face index -> head index
         slots: list[list[int | None]] = []   # per crop: face index per view
         for crop in crops:
             per_view: list[int | None] = []
@@ -865,40 +1092,85 @@ class GenderClassifier:
                     or crop.shape[1] < 32:
                 slots.append(per_view)
                 continue
+            # both views show the SAME owned face (the 0.55 view is the top
+            # of the 0.70 view): one CLIP head score per person, not per view
+            head_i = None
             for view in self._views(crop):
-                f = self._face_input(view)
-                if f is None:
+                r = self._face_input(view)
+                if r is None:
                     per_view.append(None)
                 else:
                     per_view.append(len(faces))
-                    faces.append(f)
+                    faces.append(r[0])
+                    if head_i is None:
+                        head_i = len(heads)
+                        heads.append(r[1])
+                    face_head.append(head_i)
             slots.append(per_view)
         probs = None
+        clip_w: list[float] | None = None
         if faces:
             try:
-                # decision boundaries on P(Woman): argmax 0.5, Woman vote
-                # threshold, Man veto 0.85 (P(W)=0.15), early-stop 0.95
-                # (P(W)=0.05). Faces near any of them get exact FP32.
-                bnds = (0.5, float(self.threshold), 0.15, 0.05)
+                # decision boundaries on P(Woman) (deepface): legacy 0.5 /
+                # threshold / Man 0.85 (0.15) / 0.95 (0.05) and fusion 0.02.
+                # Faces near any of them get exact FP32.
+                bnds = (0.5, float(self.threshold), 0.15, 0.05,
+                        FUSE_DEEP_MIN_PW)
                 probs = np.asarray(self._runner(np.stack(faces), bnds),
                                    dtype=np.float32).reshape(len(faces), -1)
             except Exception as e:
                 print(f"gender inference failed ({type(e).__name__}: {e}) "
                       f"-> uncertain")
                 probs = None
-        labels = ("Woman", "Man")
+            if probs is not None and gender_fusion_on():
+                try:
+                    import appearance_gender as ag
+                    clip_w = ag.face_woman_scores(heads)
+                except Exception as e:
+                    if not _GENDER_LOADED_MSG.get("clip_warned"):
+                        print(f"CLIP face check unavailable ({type(e).__name__}: "
+                              f"{e}) -> deepface-only rules")
+                        _GENDER_LOADED_MSG["clip_warned"] = True
+                    clip_w = None
+        if probs is None:
+            return out
+        if not gender_fusion_on() or clip_w is None:
+            return self._legacy_decide(slots, probs)
         for ci, per_view in enumerate(slots):
+            woman, man, unc = [], [], []
+            for fi in per_view:
+                if fi is None:
+                    continue
+                pw = float(probs[fi][0])
+                lab, conf = self._fused_view(pw, clip_w[face_head[fi]])
+                (woman if lab == "Woman" else man if lab == "Man"
+                 else unc).append(conf)
+            if woman and not man:
+                out[ci] = ("Woman", max(woman))
+            elif man and not woman:
+                out[ci] = ("Man", max(man))
+            elif woman and man:
+                out[ci] = (None, 0.5)       # views disagree -> fail-open
+            elif unc:
+                out[ci] = (None, max(unc))
+            else:
+                out[ci] = (None, 0.0)
+        return out
+
+    def _legacy_decide(self, slots, probs) -> list[tuple[str | None, float]]:
+        """Historical deepface-only decision rules (HALAL_GENDER_FUSION=0)."""
+        out: list[tuple[str | None, float]] = []
+        labels = ("Woman", "Man")
+        for per_view in slots:
             best_woman: float | None = None
             best_man: float | None = None
             decided = None
             for fi in per_view:
-                if fi is None or probs is None:
+                if fi is None:
                     continue
                 p = probs[fi][:2]
                 k = int(np.argmax(p))
                 dom, conf = labels[k], float(p[k])
-                if conf > 1.0:
-                    conf /= 100.0
                 if dom == "Woman":
                     if conf >= self.threshold:
                         decided = ("Woman", conf)
@@ -911,13 +1183,13 @@ class GenderClassifier:
                 if best_man is not None and best_man >= 0.95:
                     break
             if decided is not None:
-                out[ci] = decided
+                out.append(decided)
             elif best_woman is not None:
-                out[ci] = (None, best_woman)
+                out.append((None, best_woman))
             elif best_man is not None:
-                out[ci] = ("Man", best_man)
+                out.append(("Man", best_man))
             else:
-                out[ci] = (None, 0.0)
+                out.append((None, 0.0))
         return out
 
     # ---- per-frame prefetch: callers that will classify several boxes of
@@ -1009,6 +1281,7 @@ class Segment:
     box1: Box
     conf: float
     scene: int = -1     # first frame of the owning scene (-1 = unknown)
+    no_hold: bool = False  # man-guard verified explicit end: no pass-2 hold
 
     def __post_init__(self):
         # Legacy call sites construct Segment positionally; default scene to
@@ -1533,12 +1806,13 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
     ramp = max(1, int(round(BLUR_RAMP_SEC * fps)))
     if bounds:
         def hold_iv(s: Segment) -> tuple[int, int]:
+            h = 0 if s.no_hold else hold
             _s0, s1 = scene_of(s.start, bounds)
-            return (s.start, min(s.end + hold, s1 - 1,
-                                 int(total - 1) if total else s.end + hold))
+            return (s.start, min(s.end + h, s1 - 1,
+                                 int(total - 1) if total else s.end + h))
     else:
         def hold_iv(s: Segment) -> tuple[int, int]:
-            return (s.start, s.end + hold)
+            return (s.start, s.end + (0 if s.no_hold else hold))
     ext_ivs = merge_intervals([hold_iv(s) for s in segments])
     # map uid -> its segments (extended intervals re-pair with nearest uid)
     uid_ivs: dict[int, list[list[int]]] = {}
@@ -1576,7 +1850,7 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
     # decoder converts with BT.601 coefficients (measured: exact match), so
     # BT.601 here restores the source's original YUV values; the source's
     # own colour tags (e.g. bt709) are then correct for the output.
-    yuv = "nv12" if "hevc_qsv" in enc else "yuv420p"
+    yuv = "yuv420p" if "libx265" in enc else "nv12"   # hw encoders: nv12
     vf = f"scale=out_color_matrix=bt601:out_range=tv,format={yuv}"
     tags = getattr(args, "color_args", None) or ["range=tv"]
     vf += ",setparams=" + ":".join(tags)
@@ -1587,10 +1861,32 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
     print("+ " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
+    # Compositing runs on a CPU thread pool while the main thread decodes
+    # and refreshes masks on the GPU (OpenCV/numpy release the GIL), so CPU
+    # cores and the Iris Xe work at the same time. Frames are written to
+    # the encoder strictly in order; the queue bounds memory.
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    n_threads = max(1, int(os.environ.get(
+        "HALAL_BLUR_THREADS", str(max(2, min(8, (os.cpu_count() or 4) // 2))))))
+    pool = ThreadPoolExecutor(max_workers=n_threads)
+    pending: deque = deque()
+    max_pending = n_threads * 3
+
+    def _composite(frm, ops):
+        for (b, a, mk) in ops:
+            blur_region(frm, b, args.blur_strength, args.blur_mode, a, mask=mk)
+        return frm.tobytes()
+
+    def _drain(keep: int) -> None:
+        while len(pending) > keep:
+            proc.stdin.write(pending.popleft().result())
+
     cap = cv2.VideoCapture(str(src))
     limit = int((args.max_seconds or 10 ** 9) * fps)
     n_blur = 0
     n_masked = 0
+    n_vetoed = 0
     pbar = tqdm(total=min(total, limit) if total else None, unit="f", desc="blur")
     idx = 0
     last_refresh = -10 ** 9
@@ -1646,11 +1942,13 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
                                         forbidden) if assigned.get(k) is not None
                         else _box_mask(boxes[k], forbidden, W, H,
                                        face_rects=unowned))
+            born_veto = _target_vetoes(frame, born, faces) if born else []
             for k, (s, iv) in enumerate(entries):
                 running.append([s, iv, born[k] if born else None, idx,
                                 (boxes[k][0] + boxes[k][2] / 2.0,
                                  boxes[k][1] + boxes[k][3] / 2.0)
-                                if born else None])
+                                if born else None,
+                                bool(born_veto[k]) if born_veto else False])
         # drop expired
         running = [r for r in running if idx <= r[1][1]]
         if running and masks_on and idx - last_refresh >= MASK_EVERY:
@@ -1695,8 +1993,22 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
                 # her' complaint)
                 r[4] = (boxes[i][0] + boxes[i][2] / 2.0,
                         boxes[i][1] + boxes[i][3] / 2.0)
+            # TARGET CHECK: whoever's silhouette is about to be blurred must
+            # not be a man (a man standing in front of / beside the woman
+            # inside her box gets her mask assignment: Godfather 72-77 s,
+            # 130 s). Vetoed until the next refresh (~0.25 s).
+            vetoes = _target_vetoes(frame, [r[2] for r in running], faces)
+            for r, v in zip(running, vetoes):
+                # STICKY: once a man was seen in this blur's shape it stays
+                # off for the rest of the segment (the silhouette score can
+                # hover around the cut-off and flicker the blur back on)
+                r[5] = bool(r[5] or v)
             last_refresh = idx
+        ops: list = []
         for r in running:
+            if len(r) > 5 and r[5]:
+                n_vetoed += 1
+                continue
             s, iv = r[0], r[1]
             a0, a1 = iv
             # ramp factor: fade over `ramp` frames at both ends of interval
@@ -1721,14 +2033,16 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
                 dy = int(round(cur_cy - r[4][1]))
                 if dx or dy:
                     use_mask = (mx0 + dx, my0 + dy, mf)
-            blur_region(frame, box, args.blur_strength, args.blur_mode,
-                        alpha, mask=use_mask)
+            ops.append((box, alpha, use_mask))
             if r[2] is not None:
                 n_masked += 1
             n_blur += 1
-        proc.stdin.write(frame.tobytes())
+        pending.append(pool.submit(_composite, frame, ops))
+        _drain(max_pending)
         idx += 1
         pbar.update(1)
+    _drain(0)
+    pool.shutdown()
     pbar.close()
     cap.release()
     proc.stdin.close()
@@ -1737,7 +2051,8 @@ def blur_pass(src: Path, dst: Path, segments: list[Segment], args,
         raise RuntimeError(f"ffmpeg encoder exited {ret}")
     if masks_on:
         print(f"mask-gated person blurs: {n_masked}/{n_blur} "
-              f"(rest rectangle fallback)")
+              f"(rest rectangle fallback); target check vetoed "
+              f"{n_vetoed} person-frames (man inside the blur shape)")
     return n_blur
 
 
@@ -1811,6 +2126,52 @@ def _interp_box(s: Segment, idx: int) -> Box:
 
 
 # --------------------------------------------------------------------------- main
+
+def _record_blur_plan(audit_out: Path, segments, focus_segs, cleanup_dec,
+                      fps: float) -> None:
+    """Write the FINAL blur segment list (what pass 2 will draw) into the
+    audit, each with its source, so every blurred pixel is traceable:
+    detect (cleanup-kept), recall/salvage (uid >= 10M), focus (crowd)."""
+    fset = {id(s) for s in focus_segs}
+    rows = []
+    for s in sorted(segments, key=lambda x: x.start):
+        if id(s) in fset:
+            src = "focus"
+        elif s.uid >= 10_000_000:
+            src = "recall/salvage"
+        else:
+            src = "detect"
+        rows.append({"uid": s.uid, "source": src,
+                     "sec": [round(s.start / fps, 2), round(s.end / fps, 2)],
+                     "frames": [s.start, s.end],
+                     "box0": [round(v, 1) for v in s.box0],
+                     "box1": [round(v, 1) for v in s.box1],
+                     "cleanup": cleanup_dec.get(str(s.uid))})
+    try:
+        doc = json.loads(audit_out.read_text(encoding="utf-8")) \
+            if audit_out.is_file() else {}
+        doc["blur_segments"] = rows
+        audit_out.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    except Exception as e:
+        print(f"blur plan not recorded ({type(e).__name__}: {e})")
+
+
+def _resolve_detect_workers(spec: str | None) -> list[str]:
+    """'auto' -> ['gpu', 'cpu'] when OpenVINO sees a GPU (Iris Xe and CPU
+    detect in parallel), else a single in-process pass."""
+    spec = (spec or "auto").strip().lower()
+    if spec in ("1", "single", "none", ""):
+        return ["auto"]
+    if spec == "auto":
+        if os.environ.get("HALAL_ACCEL", "auto").lower() == "off":
+            return ["off"]
+        import ov_accel
+        if ov_accel.torch_device() is not None:
+            return ["auto"]              # one CUDA/MPS process is fastest
+        dev = ov_accel.ov_device()
+        return ["gpu", "cpu"] if dev and dev.startswith("GPU") else ["auto"]
+    return [d.strip() for d in spec.split(",") if d.strip()]
+
 
 def _detect_fingerprint(src: Path, args) -> dict:
     """Everything the detect pass output depends on (checkpoint validity)."""
@@ -1939,7 +2300,7 @@ def main() -> int:
     ap.add_argument("--blur-mode", choices=["gauss", "pixel"], default="gauss")
     ap.add_argument("--pad", type=float, default=None,
                     help="blur box padding fraction (default 0.06, was 0.10)")
-    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="auto",
+    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="off",
                     help="auto = blur ALL non-principal people in crowd "
                          "windows (>= %d simultaneous blur tracks); on/off "
                          "force it. Wholesale coverage kills flicker of "
@@ -1962,8 +2323,11 @@ def main() -> int:
     ap.add_argument("--max-seconds", type=float, default=None)
     ap.add_argument("--yolo-weights", default="yolo11n.pt")
     ap.add_argument("--imgsz", type=int, default=480)
-    ap.add_argument("--encoder", choices=["auto", "x265"], default="auto",
-                    help="auto = hevc_qsv if available; x265 = force libx265")
+    ap.add_argument("--encoder", choices=["auto", "x265", *HW_ENCODERS],
+                    default="auto",
+                    help="auto = first working hardware HEVC encoder "
+                         "(NVENC / Quick Sync / AMF / VideoToolbox), else "
+                         "libx265; or force one")
     ap.add_argument("--crf", type=int, default=26, help="encoder quality (x265 CRF / qsv global_quality)")
     ap.add_argument("--preset", default="veryfast", help="libx265 preset when x265 is used")
     ap.add_argument("--cleanup", dest="cleanup", action="store_true", default=True,
@@ -1993,6 +2357,21 @@ def main() -> int:
     ap.add_argument("--no-person-masks", dest="person_masks",
                     action="store_false",
                     help="plain rectangle blur (old behavior)")
+    ap.add_argument("--detect-workers", default="auto",
+                    help="parallel detection devices, comma list of gpu/cpu "
+                         "(one worker process each), e.g. 'gpu,cpu' = Iris Xe "
+                         "and CPU together; '1' = single in-process pass; "
+                         "auto = gpu,cpu when an Intel GPU is present")
+    ap.add_argument("--no-man-guard", dest="man_guard", action="store_false",
+                    default=True,
+                    help="skip the final man guard (NOT recommended): every "
+                         "blur segment is re-checked every 0.5 s and cut "
+                         "wherever a man is seen in its box")
+    ap.add_argument("--plan-only", action="store_true",
+                    help="run every decision stage, write the final blur "
+                         "segments to the audit, skip the blur/encode pass")
+    ap.add_argument("--detect-only", action="store_true",
+                    help="stop after the detect pass (benchmarking)")
     ap.add_argument("--reuse-detect", action="store_true",
                     help="resume: reuse the detect-pass checkpoint "
                          "(<audit>.detect.json) when input+settings match")
@@ -2033,8 +2412,13 @@ def main() -> int:
     segments = None
     if args.reuse_detect:
         segments = _load_detect_checkpoint(ckpt, fingerprint)
+    devices = _resolve_detect_workers(args.detect_workers)
     if segments is None:
-        if args.schedule == "sparse":
+        if args.schedule == "sparse" and len(devices) > 1:
+            from detect_workers import run_parallel_detect
+            segments, _cands = run_parallel_detect(
+                src, args, audit_out, bounds, fps, total, devices)
+        elif args.schedule == "sparse":
             sparse_detect.set_scene_bounds(bounds)
             segments = sparse_detect.detect_pass_sparse(cap, total, fps, args, audit_out)
         else:
@@ -2044,6 +2428,10 @@ def main() -> int:
                                 sparse_detect.get_behind_candidates())
     t1 = time.time()
     cap.release()
+    if args.detect_only:
+        print(f"--detect-only: detect pass {t1 - t0:.0f}s, "
+              f"{len(segments)} segments")
+        return 0
     all_segments = list(segments)   # pre-cleanup (front-recall needs boxes)
     print(f"Decided blur segments: {len(segments)} (detect pass: {t1 - t0:.0f}s)")
 
@@ -2151,7 +2539,11 @@ def main() -> int:
 
     if segments or args.gender_mode != "none":
         print("Pass 2/2: blur + encode")
+        fsegs: list = []
         if args.focus_mode != "off" and segments:
+            print("WARNING: focus mode freezes blur boxes for ~3 s in crowd "
+                  "windows; a man who moves into a frozen box gets blurred "
+                  "(Godfather 101 s). Off by default.")
             from video_blur import build_focus_additions
             fsegs, frep = build_focus_additions(segments, fps, bounds=bounds)
             if fsegs:
@@ -2172,6 +2564,38 @@ def main() -> int:
                 print("Focus mode: no crowd windows met the threshold "
                       f"(>= {FOCUS_MIN_UIDS} simultaneous blur tracks) - "
                       "no wholesale coverage added.")
+        if args.man_guard and args.gender_mode == "auto" and segments:
+            from man_guard import guard_segments
+            t_g0 = time.time()
+            fset = {id(x) for x in fsegs}
+            src_of = {}
+            for x in segments:
+                src_of[id(x)] = "focus" if id(x) in fset else None
+            guarded, gstats = guard_segments(
+                src, segments, fps, total, bounds, BLUR_HOLD_SEC, args.pad)
+            # keep focus labelling for the audit (guard returns copies)
+            fsegs = [g for g in guarded
+                     if g.uid in {x.uid for x in fsegs} and g.scene in
+                     {x.scene for x in fsegs}] if fsegs else []
+            segments = guarded
+            print(f"Man guard: {gstats['samples']} samples, "
+                  f"{gstats['man_samples']} man sightings "
+                  f"({gstats['man_by_face']} face, {gstats['man_by_body']} "
+                  f"body, {gstats['man_by_shape']} blur-shape) -> "
+                  f"{gstats['segments_trimmed']} segments trimmed, "
+                  f"{gstats['segments_removed']} removed "
+                  f"({time.time() - t_g0:.0f}s)")
+            try:
+                doc = json.loads(audit_out.read_text(encoding="utf-8"))
+                doc["man_guard"] = gstats
+                audit_out.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+            except Exception:
+                pass
+        _record_blur_plan(audit_out, segments, fsegs, cleanup_decisions, fps)
+        if args.plan_only:
+            print(f"--plan-only: {len(segments)} blur segments written to "
+                  f"the audit (blur_segments); no video encoded")
+            return 0
         n = blur_pass(src, dst, segments, args, W, H, fps, total, bounds=bounds)
         print(f"Person-frame blurs applied: {n}")
     else:

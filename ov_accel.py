@@ -63,15 +63,47 @@ def ov_device() -> str | None:
         print(f"[accel] OpenVINO unavailable ({type(e).__name__}: {e}) "
               f"-> legacy CPU path")
         return None
-    if mode == "cpu":
+    if mode in ("cpu", "cuda", "mps"):
         return "CPU"
     if mode == "gpu":
         return "GPU" if any(d.startswith("GPU") for d in devs) else "CPU"
     return "GPU" if any(d.startswith("GPU") for d in devs) else "CPU"
 
 
+_TORCH_DEV = {"dev": "unset"}
+
+
+def torch_device() -> str | None:
+    """PyTorch GPU for YOLO / YOLO-seg / CLIP on non-Intel machines:
+    'cuda:0' (NVIDIA) or 'mps' (Apple Silicon), else None.
+
+    HALAL_ACCEL=auto prefers a CUDA/MPS GPU over OpenVINO (a discrete GPU
+    beats an iGPU); cuda / mps force it; gpu / cpu / off never use it. The
+    gender model always stays on OpenVINO (Intel GPU, or the CPU of any
+    x86 / Apple-Silicon machine) with TensorFlow as the last fallback."""
+    if _TORCH_DEV["dev"] != "unset":
+        return _TORCH_DEV["dev"]
+    mode = accel_mode()
+    dev = None
+    if mode in ("auto", "cuda", "mps"):
+        try:
+            import torch
+            if mode in ("auto", "cuda") and torch.cuda.is_available():
+                dev = "cuda:0"
+            elif mode in ("auto", "mps") and getattr(
+                    torch.backends, "mps", None) is not None                     and torch.backends.mps.is_available():
+                dev = "mps"
+        except Exception:
+            dev = None
+    _TORCH_DEV["dev"] = dev
+    return dev
+
+
 def describe() -> str:
+    t = torch_device()
     d = ov_device()
+    if t is not None:
+        return (f"PyTorch {t} (YOLO/CLIP) + OpenVINO {d or 'off'} (gender)")
     if d is None:
         return "legacy CPU (OpenVINO off)"
     try:
@@ -95,11 +127,11 @@ def rect_shape(imgsz: int, W: int, H: int, stride: int = 32) -> tuple[int, int]:
     return (min(h, imgsz), min(w, imgsz))
 
 
-def yolo_torch(weights: str, task: str = "detect"):
-    """Reference PyTorch-CPU YOLO (legacy path)."""
+def yolo_torch(weights: str, task: str = "detect", device: str = "cpu"):
+    """PyTorch YOLO: CPU (legacy reference) or a CUDA / MPS GPU."""
     from ultralytics import YOLO
     src = MODELS_DIR / weights
-    return YOLO(str(src) if src.is_file() else weights, task=task), "cpu"
+    return YOLO(str(src) if src.is_file() else weights, task=task), device
 
 
 def yolo(weights: str, imgsz, task: str = "detect"):
@@ -289,8 +321,8 @@ def clip_image_runner(visual_module):
         if _CLIP["runner"] is not None:
             return _CLIP["runner"] or None
         dev = ov_device()
-        if dev is None:
-            _CLIP["runner"] = False
+        if dev is None or torch_device() is not None:
+            _CLIP["runner"] = False     # torch GPU (CUDA/MPS) or legacy CPU
             return None
         try:
             import openvino as ov

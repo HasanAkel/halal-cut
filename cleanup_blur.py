@@ -118,6 +118,7 @@ def cleanup_segments(
 
     # 1) plan: one mid-frame sample per uid (geometry junk dropped up front)
     plan: dict[int, list[tuple[int, Box]]] = defaultdict(list)
+    extra_plan: dict[int, list[tuple[int, Box]]] = defaultdict(list)
     for uid, segs in by_uid.items():
         # Sample mid of the longest segment for this uid.
         s = max(segs, key=lambda x: x.end - x.start)
@@ -129,19 +130,39 @@ def cleanup_segments(
             decisions[uid] = f"cleanup drop ({geo_note})"
             continue
         plan[mid].append((uid, box))
+        if style != "anime":
+            # live: 4 more samples across the uid's whole span. One mid
+            # frame dropped real women whose face was turned away right
+            # there (the bride at 2:05, looking down at 128.6 s).
+            f0 = min(x.start for x in segs)
+            f1 = max(x.end for x in segs)
+            for q in (0.1, 0.3, 0.7, 0.9):
+                f = int(f0 + q * (f1 - f0))
+                own = min(segs, key=lambda g: 0 if g.start <= f <= g.end
+                          else min(abs(f - g.start), abs(f - g.end)))
+                extra_plan[f].append((uid, _interp_box(own, f)))
 
     # 2) read every needed frame in ONE front-to-back pass; keep only crops
     crops: dict[int, np.ndarray] = {}
-    for fidx, frame in iter_frames(src, plan.keys()):
-        for uid, box in plan[fidx]:
+    extra_crops: dict[int, list] = defaultdict(list)
+    for fidx, frame in iter_frames(src, set(plan.keys()) | set(extra_plan.keys())):
+        for uid, box in plan.get(fidx, []):
             x, y, w, h = (int(v) for v in box)
             x0, y0 = max(0, x), max(0, y)
             x1, y1 = min(W, x + w), min(H, y + h)
             crops[uid] = frame[y0:y1, x0:x1].copy()
+        for uid, box in extra_plan.get(fidx, []):
+            x, y, w, h = (int(v) for v in box)
+            x0, y0 = max(0, x), max(0, y)
+            x1, y1 = min(W, x + w), min(H, y + h)
+            c = frame[y0:y1, x0:x1]
+            if c.size and c.shape[0] >= 32 and c.shape[1] >= 32:
+                extra_crops[uid].append(c.copy())
 
     # 3) live: one batched gender pass over all crops (GPU when available)
     planned = [uid for items in plan.values() for uid, _b in items]
     live_res: dict[int, tuple] = {}
+    extra_res: dict[int, list] = defaultdict(list)
     if not (style == "anime" and anime_confirm is not None) \
             and hasattr(clf, "classify_many"):
         ok_uids = [u for u in planned if u in crops
@@ -151,6 +172,11 @@ def cleanup_segments(
             chunk = ok_uids[i:i + 32]
             for u, r in zip(chunk, clf.classify_many([crops[u] for u in chunk])):
                 live_res[u] = r
+        flat = [(u, c) for u, cs in extra_crops.items() for c in cs]
+        for i in range(0, len(flat), 32):
+            ch = flat[i:i + 32]
+            for (u, _c), r in zip(ch, clf.classify_many([c for _u, c in ch])):
+                extra_res[u].append(r)
 
     for uid in planned:
         crop = crops.get(uid)
@@ -184,13 +210,22 @@ def cleanup_segments(
         else:
             label, conf = (live_res[uid] if uid in live_res
                            else clf.classify(crop))
-            if label == "Woman" and conf >= thr:
+            samples = [(label, conf)] + extra_res.get(uid, [])
+            men = [c for lab, c in samples if lab == "Man"]
+            women = [c for lab, c in samples if lab == "Woman" and c >= thr]
+            # Keep a track whose samples show the woman at least as often as
+            # a man. Men are removed at the RIGHT moments afterwards by the
+            # man guard (every 0.5 s, face + body), instead of dropping the
+            # whole track for one late sample where the box had drifted onto
+            # a man (that dropped the bride at 2:05 entirely).
+            if women and len(women) >= len(men):
                 keep = True
-                note = f"Woman P={conf:.2f}"
-            elif label == "Man":
-                note = f"Man P={conf:.2f}"
+                note = (f"Woman P={max(women):.2f} ({len(women)}/{len(samples)} "
+                        f"samples, {len(men)} man -> man guard trims)")
+            elif men:
+                note = f"Man P={max(men):.2f} ({len(samples)} samples)"
             else:
-                note = f"uncertain P={conf:.2f}"
+                note = f"uncertain P={conf:.2f} ({len(samples)} samples)"
 
         if keep:
             kept_uids.add(uid)

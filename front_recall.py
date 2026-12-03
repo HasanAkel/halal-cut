@@ -240,6 +240,30 @@ def front_recall_segments(
             stats["engine_error"] = f"{type(e).__name__}: {e}"
             verdicts = [("uncertain", 0.0, {"error": str(e)})] * len(crops)
             facing = [0.5] * len(crops)
+        # FACE EVIDENCE beats appearance guesses. A crop whose own (owned,
+        # aligned) face the fused deepface+CLIP classifier calls Woman is
+        # front-facing by definition: CLIP's back-of-head prompt scored the
+        # bride at 2:05 (looking down, veil) as "behind" (facing 0.02-0.44)
+        # and skipped her. A face-level Man overrides to male (men first).
+        try:
+            from video_blur import GenderClassifier
+            clf = GenderClassifier(0.80)
+            fres: list = []
+            for i in range(0, len(crops), 32):
+                fres += clf.classify_many(crops[i:i + 32])
+            verdicts = list(verdicts)
+            facing = list(facing)
+            for k, (lab, conf) in enumerate(fres):
+                if lab == "Woman":
+                    verdicts[k] = ("female", max(float(verdicts[k][1]), conf),
+                                   {"face": f"Woman {conf:.2f}"})
+                    facing[k] = 1.0
+                    stats["face_woman"] = stats.get("face_woman", 0) + 1
+                elif lab == "Man":
+                    verdicts[k] = ("male", 0.0, {"face": f"Man {conf:.2f}"})
+                    stats["face_man"] = stats.get("face_man", 0) + 1
+        except Exception as e:
+            stats["face_check_error"] = f"{type(e).__name__}: {e}"
 
     # per-group vote tally (piece-level: votes carry their group, frame, box)
     group_votes: dict[int, list[tuple[str, float, float]]] = {}
@@ -411,6 +435,7 @@ def salvage_dropped(
     keys = sorted(crops)
     df_res: dict = {}
     clip_res: dict = {}
+    clip_det: dict = {}
     if keys:
         try:
             from video_blur import GenderClassifier
@@ -419,7 +444,8 @@ def salvage_dropped(
                 ch = keys[i:i + 32]
                 for k, (lab, conf) in zip(ch, clf.classify_many(
                         [crops[k] for k in ch])):
-                    df_res[k] = (lab == "Woman" and conf >= 0.85, float(conf or 0.0))
+                    df_res[k] = (lab == "Woman" and conf >= 0.85,
+                                 float(conf or 0.0), lab == "Man")
         except Exception as e:
             print(f"salvage deepface error {type(e).__name__}: {e}")
         try:
@@ -429,21 +455,26 @@ def salvage_dropped(
                 heur = ag.hair_heuristics(ag.upper_body_crop(crops[k]))
                 v, s, _d = ag.verdict_from_emb(emb, heur)
                 clip_res[k] = (v, s, fb)
+                clip_det[k] = (v, s, _d)
         except Exception as e:
             print(f"salvage CLIP error {type(e).__name__}: {e}")
 
-    # 3) per-segment verdict; votes stop at the first deepface Woman hit
-    #    (same semantics as the historical sample-by-sample loop)
+    # 3) per-segment verdict over ALL samples (the old loop stopped at the
+    #    first Woman hit and never saw the man standing in the box later:
+    #    Godfather 77 s / 79.8 s). Any face-level Man or appearance-male vote
+    #    keeps the segment dropped.
     for si, sg in enumerate(todo):
         votes = []
+        body_details: list = []
+        face_man = False
         for pi in range(len(samples[si])):
             if (si, pi) not in crops:
                 continue
-            df_ok, df_conf = df_res.get((si, pi), (False, 0.0))
+            df_ok, df_conf, is_man = df_res.get((si, pi), (False, 0.0, False))
+            face_man = face_man or is_man
             v, s, face = clip_res.get((si, pi), ("uncertain", 0.0, 0.5))
             votes.append((df_ok, df_conf, v, s, face))
-            if df_ok:
-                break
+            body_details.append(clip_det.get((si, pi), ("", 0.0, {})))
         kinds = [v for _ok, _c, v, _s, _f in votes]
         best_clip = max((s for _o, _c, v, s, _f in votes
                          if v == "female"), default=0.0)
@@ -455,8 +486,11 @@ def salvage_dropped(
                                           round(sg.end / fps, 2)],
                  "clip_votes": kinds, "best_clip": round(best_clip, 3),
                  "salvaged": False}
-        if n_m >= 2:
-            entry["note"] = "male votes -> stay dropped"
+        strong_male_body = any(
+            (d2 or {}).get("p_female", 1.0) <= 0.12
+            for (_v, _s, d2) in body_details)
+        if face_man or strong_male_body:
+            entry["note"] = "male face / strongly male body -> stay dropped"
         elif df_hit:
             entry["note"] = "deepface Woman P>=0.85"
             entry["salvaged"] = True

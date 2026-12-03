@@ -42,6 +42,7 @@ import numpy as np
 SPEECH_INSTR_DUCK = 0.12   # instrumental kept under speech (was 0.22; user
                            # round 3: "making the music a little quieter")
 VAD_SMOOTH_SEC = 0.40      # crossfade width between speech/music paths
+MUTE_HANGOVER_SEC = 0.30   # mute mode: speech mask widened this much per side
 LEGACY_SUBTRACT = 0.82     # flat-path alpha (unchanged behavior)
 LEGACY_VOCAL_BLEND = 0.35
 
@@ -266,6 +267,11 @@ def rebuild_stream(mix_wav: Path, instr_wav: Path, voc_wav: Path,
               limit, write PCM16 to `out_wav` (via a .part file)
     mode="flat": legacy karaoke (no VAD) = music path everywhere with one
     global loudness match to vocals x boost (capped 3x).
+    mode="mute" (default via HALAL_MUSIC_GAPS=mute): outside speech the
+    output is SILENT (no residual music at all); during speech it is the
+    vocals stem + a low ducked instrumental. The speech mask is widened by
+    MUTE_HANGOVER_SEC on both sides first so word onsets/tails are never
+    clipped, and the 0.4 s mask smoothing gives soft fades.
     All three wavs must share one sample rate (48 kHz).
     """
     import soundfile as sf
@@ -285,6 +291,12 @@ def rebuild_stream(mix_wav: Path, instr_wav: Path, voc_wav: Path,
     ch = min(i.channels for i in infos)
     B = max(sr, int(block_sec * sr))
     flat = mode == "flat" or mask16 is None
+    mute = mode == "mute" and not flat
+    if mute:
+        from scipy.ndimage import maximum_filter1d, uniform_filter1d
+        k = max(1, int(2 * MUTE_HANGOVER_SEC * MASK_SR))
+        mask16 = maximum_filter1d(mask16, size=k)
+        mask16 = uniform_filter1d(mask16, size=max(1, int(0.15 * MASK_SR)))
 
     def blocks():
         with sf.SoundFile(str(mix_wav)) as a, sf.SoundFile(str(instr_wav)) as b, \
@@ -308,6 +320,8 @@ def rebuild_stream(mix_wav: Path, instr_wav: Path, voc_wav: Path,
         if flat:
             return music
         speech = z + duck * y
+        if mute:
+            return m[:, None] * speech           # silence between speech
         return m[:, None] * speech + (1.0 - m)[:, None] * music
 
     # ---- pass 1: statistics
@@ -333,7 +347,8 @@ def rebuild_stream(mix_wav: Path, instr_wav: Path, voc_wav: Path,
                 subs.append(out[::97][sm[::97]].ravel())
     sub = np.concatenate(subs) if subs else np.zeros(0, np.float32)
     r = lambda ss, k: (ss / k) ** 0.5 if k else 0.0  # noqa: E731
-    metrics: dict = {"total_samples": int(n), "mode": "flat" if flat else "vad",
+    metrics: dict = {"total_samples": int(n),
+                     "mode": "flat" if flat else ("mute" if mute else "vad"),
                      "rms_mix": round(r(ss_all_mix, n_all), 5),
                      "rms_vocals": round(r(ss_all_voc, n_all), 5)}
     g = 1.0

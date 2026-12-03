@@ -59,8 +59,22 @@ def _lazy_clip():
         "ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=str(CLIP_CACHE))
     tok = open_clip.get_tokenizer("ViT-B-32")
     model.eval()
-    _MODEL.update(model=model, preprocess=preprocess, tok=tok)
+    import ov_accel
+    dev = ov_accel.torch_device()          # NVIDIA CUDA / Apple MPS
+    if dev is not None:
+        model = model.to(dev)
+    _MODEL.update(model=model, preprocess=preprocess, tok=tok, dev=dev or "cpu")
     return model, preprocess, tok
+
+
+def _dev() -> str:
+    return _MODEL.get("dev") or "cpu"
+
+
+def _encode_text(model, tok, prompts):
+    """Normalized text embeddings, returned on the CPU."""
+    et = model.encode_text(tok(prompts).to(_dev()))
+    return (et / et.norm(dim=-1, keepdim=True)).float().cpu()
 
 
 def _text_embeddings():
@@ -72,9 +86,7 @@ def _text_embeddings():
     rows = []
     with torch.no_grad():
         for _name, prompts in PROMPT_SETS:
-            et = model.encode_text(tok(prompts))
-            et = et / et.norm(dim=-1, keepdim=True)
-            rows.append(et)
+            rows.append(_encode_text(model, tok, prompts))
     _TEXT_EMB = torch.cat(rows, dim=0)   # (3*2, dim): [f0,m0,f1,m1,f2,m2]
     return _TEXT_EMB
 
@@ -122,7 +134,33 @@ def hair_heuristics(crop_bgr: np.ndarray) -> dict:
     return out
 
 
-def encode_crops(crops_bgr: list[np.ndarray], batch: int = 64) -> object:
+_FACE_TEXT = None
+FACE_PROMPTS = ["a photo of a woman's face", "a photo of a man's face",
+                "a close-up photo of a woman", "a close-up photo of a man"]
+
+
+def face_woman_scores(heads_bgr: list[np.ndarray]) -> list[float]:
+    """P(woman) per HEAD crop (face + ~60% margin incl. hair), zero-shot
+    OpenCLIP. Measured on Godfather (166 faces, 2 segments): every woman
+    >= 0.97 except one at 0.81; every man/boy <= 0.91 (all but one <= 0.73),
+    while deepface VGG called many women 'Man' at >= 0.93 on this film."""
+    import torch
+    global _FACE_TEXT
+    if not heads_bgr:
+        return []
+    model, _pp, tok = _lazy_clip()
+    if _FACE_TEXT is None:
+        with torch.no_grad():
+            _FACE_TEXT = _encode_text(model, tok, FACE_PROMPTS)
+    embs = encode_crops(heads_bgr, upper_body=False)
+    with torch.no_grad():
+        p = (100.0 * embs @ _FACE_TEXT.T).softmax(dim=-1)
+    w = p[:, 0] + p[:, 2]
+    return [float(v) for v in (w / p.sum(dim=-1)).tolist()]
+
+
+def encode_crops(crops_bgr: list[np.ndarray], batch: int = 64,
+                 upper_body: bool = True) -> object:
     """CLIP image embeddings for many crops (batched, normalized).
 
     Invalid/too-small crops get a zero embedding; the caller should filter
@@ -141,7 +179,7 @@ def encode_crops(crops_bgr: list[np.ndarray], batch: int = 64) -> object:
             chunk = crops_bgr[s0:s0 + batch]
             ims = []
             for c in chunk:
-                ub = upper_body_crop(c)
+                ub = upper_body_crop(c) if upper_body else c
                 ims.append(preprocess(PILImage.fromarray(
                     cv2.cvtColor(ub, cv2.COLOR_BGR2RGB))))
             x = torch.stack(ims)
@@ -149,7 +187,7 @@ def encode_crops(crops_bgr: list[np.ndarray], batch: int = 64) -> object:
                 e = torch.from_numpy(np.asarray(ov_run(x.numpy()),
                                                 dtype=np.float32))
             else:
-                e = model.encode_image(x)
+                e = model.encode_image(x.to(_dev())).float()
             e = e / e.norm(dim=-1, keepdim=True)
             embs.append(e.cpu())
     return torch.cat(embs, dim=0) if embs else torch.zeros((0, 512))
@@ -214,9 +252,7 @@ def facing_scores(embs) -> list[float]:
             "a photo of a person facing the camera",
         ]
         with torch.no_grad():
-            et = model.encode_text(tok(prompts))
-            et = et / et.norm(dim=-1, keepdim=True)
-        _FACING_EMB = et
+            _FACING_EMB = _encode_text(model, tok, prompts)
     embs = torch.as_tensor(embs)
     if embs.ndim == 1:
         embs = embs[None, :]

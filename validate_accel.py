@@ -114,7 +114,10 @@ def main() -> int:
           f"{ta / len(frames) * 1000:.0f} ms/f | ref boxes {tot}, accel "
           f"{sum(len(a) for a in A)}, matched@0.7 {hit}/{tot}")
 
-    # ---- 2. gender on reference boxes (largest 8 per frame)
+    # ---- 2. gender on reference boxes (largest 8 per frame). Accelerator
+    # parity is checked on the deepface rules alone (the reference path has
+    # no CLIP fusion); fusion is a separate, deliberate decision change.
+    os.environ["HALAL_GENDER_FUSION"] = "0"
     clf = video_blur.GenderClassifier(args.threshold)
     crops = []
     for f, r in zip(frames, R):

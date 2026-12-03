@@ -33,6 +33,8 @@ from scene_cuts import scene_of
 
 SCENE_CUT_PDIFF = 22.0          # 64x64 gray MAD; hard cut
 EMPTY_SKIP_SEC = 1.0            # no woman → next detect in 1s (was 2s; misses FG)
+SCENE_BURST_SEC = 1.5           # after a cut: dense sampling while empty ...
+SCENE_BURST_STEP_SEC = 0.25     # ... every 0.25 s (bride at 2:05 fix)
 ACTIVE_RESAMPLE_SEC = float(os.environ.get(
     "HALAL_ACTIVE_RESAMPLE_SEC", "0.5"))   # woman present → re-check box ~2x/sec
 MOTION_REDETECT_MAD = 18.0      # ROI patch change → force redetect
@@ -86,6 +88,7 @@ def set_scene_bounds(bounds: list[int]) -> None:
 
 
 _SCENE_BOUNDS: list[int] = [0]
+_LAST_DOC: dict = {}   # audit doc of the most recent detect_pass_sparse()
 
 
 @dataclass
@@ -255,16 +258,32 @@ def _record_candidate(
     cands.append(Segment(uid, idx, idx, box, box, conf))
 
 
-def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> list[Segment]:
-    style = args.style
-    if style == "anime":
+def make_models(args) -> tuple:
+    """(detector, gender classifier) for args.style (loaded once per process)."""
+    if args.style == "anime":
         from anime_models import AnimeFaceDetector, AnimeGenderClassifier
-        detector = AnimeFaceDetector(conf=args.conf, imgsz=args.imgsz)
-        classifier = AnimeGenderClassifier(threshold=args.gender_threshold)
-    else:
-        from video_blur import GenderClassifier, PersonDetector
-        detector = PersonDetector(args.yolo_weights, args.conf, args.imgsz)
-        classifier = GenderClassifier(args.gender_threshold)
+        return (AnimeFaceDetector(conf=args.conf, imgsz=args.imgsz),
+                AnimeGenderClassifier(threshold=args.gender_threshold))
+    from video_blur import GenderClassifier, PersonDetector
+    return (PersonDetector(args.yolo_weights, args.conf, args.imgsz),
+            GenderClassifier(args.gender_threshold))
+
+
+def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path,
+                       *, start_frame: int = 0, end_frame: int | None = None,
+                       uid_base: int = 0, models: tuple | None = None
+                       ) -> list[Segment]:
+    """Sparse detection over frames [start_frame, end_frame).
+
+    Chunked use (parallel detect workers): `cap` must already be positioned
+    at start_frame and chunks must start/end on scene boundaries; tracking
+    resets at every scene cut anyway, so a chunked run makes the same
+    decisions as one sequential pass. `uid_base` keeps track ids unique
+    across chunks; `models` = (detector, classifier) reuses loaded models.
+    """
+    global _LAST_DOC
+    style = args.style
+    detector, classifier = models if models is not None else make_models(args)
 
     print("=" * 70)
     print("SPARSE DETECT: scene-cut + empty skip + box reuse")
@@ -277,18 +296,23 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     limit = int((args.max_seconds or 10 ** 9) * fps)
+    if end_frame is not None:
+        limit = min(limit, int(end_frame))
     empty_skip = max(1, int(EMPTY_SKIP_SEC * fps))
+    scene_burst_len = int(SCENE_BURST_SEC * fps)
+    scene_burst_step = max(1, int(SCENE_BURST_STEP_SEC * fps))
+    burst_until = int(start_frame) + scene_burst_len
     active_every = max(1, int(ACTIVE_RESAMPLE_SEC * fps))
     after_lock_every = max(1, int(HOLD_AFTER_LOCK_SEC * fps))
     seg_pad = max(0, int(LIVE_SEGMENT_PAD_SEC * fps)) if style == "live" else 0
     frame_limit = min(total, limit) if total else limit
 
-    next_detect = 0
+    next_detect = int(start_frame)
     prev_thumb = None
     active: list[ActiveBlur] = []
     audits: dict[int, TrackAudit] = {}
     segments: list[Segment] = []
-    next_uid = 0
+    next_uid = int(uid_base)
     n_detects = 0
     n_skips = 0
     # FG persons whose gender was never confirmed (no face / uncertain):
@@ -339,8 +363,9 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
             box = next((a.box for a in active if a.uid == uid), open_seg[uid][1])
             close_uid(uid, end, box, end_pad=end_pad)
 
-    pbar = tqdm(total=min(total, limit) if total else None, unit="f", desc="sparse")
-    idx = 0
+    pbar = tqdm(total=(min(total, limit) if total else limit) - int(start_frame),
+                unit="f", desc="sparse", disable=bool(os.environ.get("HALAL_QUIET_BARS")))
+    idx = int(start_frame)
     while True:
         ok, frame = cap.read()
         if not ok or idx >= limit:
@@ -353,7 +378,11 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
         # thumb fallback. The old pdiff>22 fired on every dance-motion spike
         # (869 false cuts in 180s), resetting tracks mid-shot; 28 + the
         # offline bounds keep resets at real cuts only.
-        hard_cut = do_thumb and _pdiff(prev_thumb, thumb) > 28.0
+        # live thumb fallback ONLY when the offline ffmpeg scene pass gave
+        # nothing: on real footage it fired on fast pans / close-ups and
+        # split one woman into a new track every 2 frames (Godfather 98.5 s)
+        hard_cut = (do_thumb and len(_SCENE_BOUNDS) <= 1
+                    and _pdiff(prev_thumb, thumb) > 28.0)
         _s0, _s1 = scene_of(idx, _SCENE_BOUNDS)
         # Offline boundaries are checked on EVERY frame: gating them on
         # do_thumb silently dropped every cut that fell on an odd frame, so
@@ -374,6 +403,7 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
             segments[:] = [s for s in segments if s.end >= s.start]
             active = []
             scene_start = idx
+            burst_until = idx + scene_burst_len
             next_detect = idx
             force = True
 
@@ -577,7 +607,11 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
             have_locked = any(a.confirms >= LIVE_LOCKED_NEED for a in active)
             if not active:
                 n_skips += 1
-                next_detect = idx + empty_skip
+                # first SCENE_BURST_SEC of every shot: sample densely so a
+                # woman whose face is unreadable on the cut frame is caught
+                # within ~0.25 s, not after a full empty-skip second
+                next_detect = idx + (scene_burst_step if idx < burst_until
+                                     else empty_skip)
             elif have_locked:
                 next_detect = idx + after_lock_every
             else:
@@ -644,7 +678,7 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
         "sparse_stats": {
             "detect_calls": n_detects,
             "empty_skip_cycles": n_skips,
-            "frames": idx,
+            "frames": idx - int(start_frame),
         },
         "tracks": [],
     }
@@ -660,6 +694,7 @@ def detect_pass_sparse(cap, total: int, fps: float, args, audit_out: Path) -> li
             "wd14": a.wd14_note or None,
             "decision": a.decision,
         })
+    _LAST_DOC = doc
     audit_out.parent.mkdir(parents=True, exist_ok=True)
     with open(audit_out, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)

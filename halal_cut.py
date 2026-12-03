@@ -97,6 +97,21 @@ def detect_style(src: Path) -> str:
     return style
 
 
+def _last_progress_line(log: Path) -> str:
+    """Most recent tqdm / status line of the video log (for live echo)."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            txt = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    parts = [p.strip() for p in txt.replace("\r", "\n").split("\n")
+             if p.strip()]
+    return parts[-1][:160] if parts else ""
+
+
 def main() -> int:
     from common import utf8_console
     utf8_console()
@@ -118,7 +133,7 @@ def main() -> int:
     ap.add_argument("--blur-strength", type=int, default=None,
                     help="default: video_blur DEFAULT_BLUR_STRENGTH (71, strong)")
     ap.add_argument("--blur-mode", choices=["gauss", "pixel"], default="gauss")
-    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="auto",
+    ap.add_argument("--focus-mode", choices=["auto", "on", "off"], default="off",
                     help="crowd scenes: blur ALL people except the principal "
                          "few (kills flicker); auto enables itself in dense "
                          "crowd windows")
@@ -146,16 +161,25 @@ def main() -> int:
     ap.add_argument("--keep-other-audio", action="store_true",
                     help="also mux the ORIGINAL other audio tracks (other "
                          "languages/commentary - these still contain music)")
-    ap.add_argument("--accel", choices=["auto", "gpu", "cpu", "off"],
+    ap.add_argument("--accel", choices=["auto", "gpu", "cpu", "cuda", "mps", "off"],
                     default=None,
                     help="model acceleration: auto = Intel iGPU via OpenVINO "
                          "when available (default); off = legacy CPU path")
+    ap.add_argument("--music-gaps", choices=["mute", "keep"], default="mute",
+                    help="karaoke audio between dialogue: mute = complete "
+                         "silence when nobody is talking (default); keep = "
+                         "previous reduced-music behaviour")
+    ap.add_argument("--workers", default="auto",
+                    help="parallel detection devices: auto (Iris Xe + CPU when "
+                         "an Intel GPU is present), 'gpu,cpu', 'gpu', '1' "
+                         "(single pass)")
     ap.add_argument("--resume", action="store_true",
                     help="reuse the saved detection checkpoint when the input "
                          "and settings match (skips the slowest stage)")
     args = ap.parse_args()
     if args.accel:
         os.environ["HALAL_ACCEL"] = args.accel
+    os.environ["HALAL_MUSIC_GAPS"] = args.music_gaps
 
     prof = PROFILES[args.quality]
     detect_every = args.detect_every or prof["detect_every"]
@@ -196,9 +220,58 @@ def main() -> int:
                              OUTPUT_DIR / "work" / f"{stem}.test{int(args.test_clip)}{src.suffix}")
         stem = src.stem
 
-    # ---------------- stage 1: audio
+    # ---------------- stage 2 (started first): video, in its own process
+    # The video stage (Iris Xe + CPU) and the audio stage (CPU: demucs,
+    # VAD, DF3) run AT THE SAME TIME; video output goes to a log file and
+    # its progress is echoed here while/after audio runs.
+    blurred = work / f"{stem}.blurred.mkv"
+    audit_json = work / f"{stem}.audit.json"
+    video_proc = None
+    video_log = work / f"{stem}.video.log"
+    if not args.skip_video:
+        cmd = [PY, "-u", str(WORKSPACE / "video_blur.py"),
+               "--input", str(src), "--output", str(blurred),
+               "--audit-json", str(audit_json),
+               "--detect-every", str(detect_every),
+               "--schedule", args.schedule,
+               "--imgsz", str(prof["imgsz"]),
+               "--yolo-weights", prof["yolo"],
+               "--blur-strength", str(args.blur_strength),
+               "--blur-mode", args.blur_mode,
+               "--gender-mode", args.gender_mode,
+               "--gender-threshold", str(args.gender_threshold),
+               "--style", style,
+               "--anime-body-width-scale", str(args.anime_body_width_scale),
+               "--anime-body-height-scale", str(args.anime_body_height_scale),
+               "--detect-workers", args.workers]
+        if args.anime_body_fusion and style == "anime":
+            cmd += ["--anime-body-fusion"]
+        if args.no_cleanup:
+            cmd += ["--no-cleanup"]
+        if args.resume:
+            cmd += ["--reuse-detect"]
+        cmd += ["--focus-mode", args.focus_mode,
+                "--encoder", prof["encoder"],
+                "--crf", str(prof["crf"]),
+                "--preset", prof["preset"]]
+        if args.test_clip:
+            cmd += ["--max-seconds", str(args.test_clip)]
+        print("\n=== Stage 2/3: video (detect + gender + blur) — running in "
+              f"parallel with audio; log: {video_log} ===")
+        print("+ " + " ".join(cmd))
+        vlog = open(video_log, "w", encoding="utf-8")
+        video_proc = subprocess.Popen(
+            cmd, stdout=vlog, stderr=subprocess.STDOUT,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    else:
+        print("Skipping video stage (--skip-video): copying original video stream")
+        run([str(ffmpeg()), "-y", "-v", "error", "-i", str(src),
+             "-map", "0:v:0", "-c", "copy", "-an", str(blurred)])
+
+    # ---------------- stage 1: audio (in this process, alongside video)
     clean_audio = work / f"{stem}.clean.m4a"
     engine = "skipped"
+    t_a0 = time.time()
     if not args.skip_audio:
         # resolve audio mode: karaoke is the default for anime (DF3 is tuned
         # for real speech and distorts stylized anime voice acting)
@@ -213,16 +286,21 @@ def main() -> int:
         full_wav = work / f"{src.stem}_full48k.wav"
         karaoke_kw = ({"full_wav": full_wav, "stems_dir": work / "karaoke"}
                       if audio_mode == "karaoke" else {})
-        res = clean_fn(
-            src, clean_audio,
-            audio_index=args.audio_index,
-            duration=None,
-            workdir=work,
-            bitrate=prof["audio_bitrate"],
-            **karaoke_kw,
-        )
+        try:
+            res = clean_fn(
+                src, clean_audio,
+                audio_index=args.audio_index,
+                duration=None,
+                workdir=work,
+                bitrate=prof["audio_bitrate"],
+                **karaoke_kw,
+            )
+        except BaseException:
+            if video_proc is not None:
+                video_proc.terminate()
+            raise
         engine = res["engine"]
-        print(f"Audio engine: {engine}")
+        print(f"Audio engine: {engine} ({time.time() - t_a0:.0f}s)")
     else:
         print("Skipping audio stage (--skip-audio)")
         if not clean_audio.is_file():
@@ -230,42 +308,27 @@ def main() -> int:
                  "-map", "0:a:0", "-c:a", "aac", "-b:a", prof["audio_bitrate"],
                  str(clean_audio)])
 
-    # ---------------- stage 2: video
-    blurred = work / f"{stem}.blurred.mkv"
-    audit_json = work / f"{stem}.audit.json"
-    if not args.skip_video:
-        print("\n=== Stage 2/3: video (person detect + gender voting + blur) ===")
-        cmd = [PY, str(WORKSPACE / "video_blur.py"),
-               "--input", str(src), "--output", str(blurred),
-               "--audit-json", str(audit_json),
-               "--detect-every", str(detect_every),
-               "--schedule", args.schedule,
-               "--imgsz", str(prof["imgsz"]),
-               "--yolo-weights", prof["yolo"],
-               "--blur-strength", str(args.blur_strength),
-               "--blur-mode", args.blur_mode,
-               "--gender-mode", args.gender_mode,
-               "--gender-threshold", str(args.gender_threshold),
-               "--style", style,
-               "--anime-body-width-scale", str(args.anime_body_width_scale),
-               "--anime-body-height-scale", str(args.anime_body_height_scale)]
-        if args.anime_body_fusion and style == "anime":
-            cmd += ["--anime-body-fusion"]
-        if args.no_cleanup:
-            cmd += ["--no-cleanup"]
-        if args.resume:
-            cmd += ["--reuse-detect"]
-        cmd += ["--focus-mode", args.focus_mode,
-                "--encoder", prof["encoder"],
-                "--crf", str(prof["crf"]),
-                "--preset", prof["preset"]]
-        if args.test_clip:
-            cmd += ["--max-seconds", str(args.test_clip)]
-        run(cmd)
-    else:
-        print("Skipping video stage (--skip-video): copying original video stream")
-        run([str(ffmpeg()), "-y", "-v", "error", "-i", str(src),
-             "-map", "0:v:0", "-c", "copy", "-an", str(blurred)])
+    if video_proc is not None:
+        print("\nWaiting for the video stage (progress from its log):")
+        last = ""
+        while video_proc.poll() is None:
+            line = _last_progress_line(video_log)
+            if line and line != last:
+                print("  " + line, flush=True)
+                last = line
+            time.sleep(15)
+        vlog.close()
+        tail = video_log.read_text(encoding="utf-8", errors="replace")
+        for ln in tail.splitlines():
+            if any(k in ln for k in ("Decided blur", "Cleanup kept",
+                                     "Front recall", "Salvage:", "Focus mode", "Man guard",
+                                     "blurs applied", "Parallel detect done",
+                                     "WARNING", "Model acceleration")):
+                print("  " + ln.strip())
+        if video_proc.returncode != 0:
+            print(tail[-3000:])
+            raise SystemExit(f"video stage failed (exit {video_proc.returncode}); "
+                             f"log: {video_log}")
 
     # ---------------- stage 3: mux
     print("\n=== Stage 3/3: mux ===")
